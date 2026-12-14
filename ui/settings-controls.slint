@@ -1,0 +1,131 @@
+import { ClickArea, ToolText, ToolSpinBox } from "controls.slint";
+import { Theme } from "theme.slint";
+export { ClickArea }
+export component Label inherits ToolText {
+    font-size: 14px;
+    vertical-alignment: center;
+}
+
+export component Hint inherits Label {
+    font-size: 12px;
+    color: Theme.muted;
+}
+
+export component ActionButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> primary;
+    callback clicked();
+    width: 110px;
+    height: 34px;
+    border-radius: 7px;
+    border-width: root.primary ? 0px : 1px;
+    border-color: touch.has-hover ? Theme.accent : Theme.border;
+    background: root.primary ? Theme.accent.with-alpha(touch.pressed ? 0.76 : touch.has-hover ? 0.9 : 1)
+        : touch.pressed ? Theme.button-pressed : touch.has-hover ? Theme.button-hover : Theme.surface;
+
+    Label {
+        width: 100%;
+        height: 100%;
+        horizontal-alignment: center;
+        color: root.primary ? Theme.accent-foreground : Theme.foreground;
+        text: root.text;
+        font-size: 13px;
+        font-weight: root.primary ? 700 : 400;
+    }
+
+    touch := ClickArea {
+        clicked => { root.clicked(); }
+    }
+}
+
+export component SettingRow inherits Rectangle {
+    in property <string> title;
+    in property <string> hint;
+    height: 74px;
+    background: Theme.surface;
+    border-radius: 10px;
+    border-color: Theme.divider;
+    border-width: 1px;
+
+    HorizontalLayout {
+        padding-left: 18px;
+        padding-right: 18px;
+        cross-axis-alignment: center;
+
+        VerticalLayout {
+            alignment: center;
+            spacing: 5px;
+
+            Label {
+                text: root.title;
+                font-weight: 600;
+            }
+
+            Hint {
+                text: root.hint;
+            }
+        }
+
+        Rectangle {
+            horizontal-stretch: 1;
+        }
+
+        @children
+    }
+}
+
+export component Switch inherits Rectangle {
+    in property <bool> checked;
+    callback toggled();
+
+    width: 40px;
+    height: 24px;
+    border-radius: self.height / 2;
+    background: root.checked ? Theme.accent : Theme.icon-disabled;
+    opacity: touch.has-hover ? 0.86 : 1;
+
+    Rectangle {
+        width: 16px;
+        height: 16px;
+        border-radius: 8px;
+        background: root.checked ? Theme.accent-foreground : Theme.background;
+        y: (parent.height - self.height) / 2;
+        x: root.checked ? parent.width - self.width - self.y : self.y;
+        animate x {
+            duration: 120ms;
+            easing: ease-out;
+        }
+    }
+
+    touch := ClickArea {
+        clicked => { root.toggled(); }
+    }
+}
+
+export component ToggleRow inherits SettingRow {
+    in property <bool> checked;
+    callback toggled();
+
+    Switch {
+        checked: root.checked;
+        toggled => { root.toggled(); }
+    }
+}
+
+export component NumberRow inherits SettingRow {
+    in property <int> minimum;
+    in property <int> maximum;
+    in property <int> step: 1;
+    in property <int> value;
+    callback committed(int);
+
+    ToolSpinBox {
+        input-width: 84px;
+        minimum: root.minimum;
+        maximum: root.maximum;
+        step-size: root.step;
+        value: root.value;
+        commit-on-finish: true;
+        committed(n) => { root.committed(n); }
+    }
+}

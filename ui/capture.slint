@@ -1,0 +1,1188 @@
+import { LineEdit } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import {
+    ToolText,
+    ToolBar,
+    ToolSpinBox,
+    ToolCheckBox,
+    ToolComboBox,
+    ColorStrip,
+    ToolSeparator,
+    ToolButton,
+} from "controls.slint";
+
+// 文字标注数据结构，用于统一渲染文字、序列号和水印
+export struct InkLabel {
+    x: float,
+    y: float,
+    width: float,
+    height: float,
+    text: string,
+    color: color,
+    size: float,
+    bold: bool,
+    italic: bool,
+    center: bool,
+    family: string,
+}
+
+export component Capture inherits Window {
+    no-frame: true;
+    full-screen: false;
+    always-on-top: true;
+    resize-border-width: 0px;
+    title: "";
+    background: transparent;
+
+    /* =================================
+     * 编辑工具 相关属性和定义
+     * ================================= */
+    in-out property <int> active-tool: 0; // 0=关闭，1=矩形，2=椭圆，3=铅笔，4=箭头，5=文字，6=序列号，7=水印，8=马赛克，9=橡皮擦
+    in property <bool> can-undo: false;
+    in property <bool> exporting: false;
+
+    property <bool> drawing: false;
+
+    in-out property <color> pen-color: Theme.pen-colors[0];
+    in-out property <int> line-width: 3;
+    in-out property <bool> filled: false;
+    in-out property <bool> equal-sides: false;
+    in-out property <bool> double-arrow: false;
+
+    in-out property <int> text-size: 24;
+    in-out property <bool> text-bold: false;
+    in-out property <bool> text-italic: false;
+    out property <string> font-name: root.font-index > 0 && root.font-index < root.font-list.length ? root.font-list[root.font-index] : "";
+    in property <[string]> font-list: ["默认字体"];
+    property <int> font-index: 0;
+
+    in property <int> serial-next: 1;
+    in-out property <int> serial-style: 0;
+    in-out property <int> serial-format: 0;
+
+    in-out property <int> effect-shape: 0;
+    in-out property <int> brush-size: 24;
+    in-out property <int> effect-strength: 12;
+    in-out property <int> mosaic-mode: 0;
+
+    in-out property <string> watermark-text: "";
+    in-out property <int> watermark-position: 0;
+    in-out property <int> watermark-size: 18;
+    in-out property <int> watermark-opacity: 15;
+    in-out property <int> watermark-spacing: 20;
+    in property <bool> watermark-mask: false;
+
+    // Rust 使用逻辑坐标绘制，使用归一化边界定位原始像素
+    out property <float> canvas-width: root.width / 1px;
+    out property <float> canvas-height: root.height / 1px;
+
+    out property <float> crop-left: root.left / max(1px, root.width);
+    out property <float> crop-top: root.top / max(1px, root.height);
+    out property <float> crop-right: root.right / max(1px, root.width);
+    out property <float> crop-bottom: root.bottom / max(1px, root.height);
+
+    in property <string> ink-path;
+    in property <color> ink-stroke;
+    in property <color> ink-fill;
+    in property <float> ink-width: 1;
+    in property <[InkLabel]> ink-labels;
+
+    in property <bool> record-supported: false;
+    callback record-request();
+
+    callback draw-event(int, float, float); // 0=按下，1=移动，2=松开，3=取消当前笔画
+    callback commit-text(string, float, float);
+    callback apply-watermark();
+    callback undo-edit();
+    callback reset-edit();
+
+    property <bool> text-editing: false;
+    property <string> edit-text;
+    property <length> edit-x;
+    property <length> edit-y;
+
+    function finish-text() {
+        if root.text-editing {
+            root.text-editing = false;
+
+            if root.edit-text != "" {
+                root.commit-text(
+                    root.edit-text,
+                    root.edit-x / root.width,
+                    root.edit-y / root.height);
+            }
+            root.edit-text = "";
+            keys.focus();
+        }
+    }
+
+    function select-tool(value: int) {
+        root.finish-text();
+
+        if root.drawing {
+            root.draw-event(3, 0, 0);
+            root.drawing = false;
+        }
+        root.active-tool = root.active-tool == value ? 0 : value;
+        keys.focus();
+    }
+
+    // 两个工具栏作为整体避让屏幕边缘
+    property <length> bars-height: root.active-tool == 0 ? 40px : 86px;
+
+    property <length> bars-y: max(
+        0px,
+        min(
+            root.height - root.bars-height,
+            root.bottom + 6px + root.bars-height <= root.height
+        ? root.bottom + 6px
+        : root.top - root.bars-height - 6px));
+
+    // 测量实际字体尺寸，避免用字符数量猜测水印宽度
+    out property <float> watermark-text-width: watermark-meter.preferred-width / 1px;
+    out property <float> watermark-text-height: watermark-meter.preferred-height / 1px;
+
+    watermark-meter := Text {
+        visible: false;
+        text: root.watermark-text;
+        font-family: root.font-name;
+        font-size: root.watermark-size * 1px;
+        font-weight: 400;
+        wrap: no-wrap;
+    }
+
+    /* =================================
+     * 放大镜 相关属性和定义
+     * ================================= */
+    in property <bool> quick;
+    in property <bool> show-guides;
+    in property <bool> show-magnifier;
+    in property <[string]> shortcuts;
+    in property <image> magnifier-image;
+    in property <color> pixel-color: #000000;
+    in property <string> pixel-hex: "#000000";
+    in property <string> pixel-rgb: "rgb(0, 0, 0)";
+    in property <bool> magnifier-ready: false;
+
+    property <bool> rgb-mode: false;
+    property <string> color-value: root.rgb-mode ? root.pixel-rgb : root.pixel-hex;
+    property <float> sample-u: capture-area.mouse-x / max(1px, root.width); // 鼠标在截图窗口中的归一化水平坐标
+    property <float> sample-v: capture-area.mouse-y / max(1px, root.height); // 鼠标在截图窗口中的归一化垂直坐标
+    property <bool> tracking: !root.quick && root.active-tool == 0 && !root.exporting && (capture-area.has-hover || capture-area.pressed);
+    property <bool> magnifier-active: root.tracking && root.show-magnifier;
+
+    callback sample-pixel(float, float);
+    callback copy-color(string);
+
+    function refresh-magnifier() {
+        if root.magnifier-active {
+            root.sample-pixel(root.sample-u, root.sample-v);
+        }
+    }
+
+    changed sample-u => { root.refresh-magnifier(); }
+    changed sample-v => { root.refresh-magnifier(); }
+    changed magnifier-active => { root.refresh-magnifier(); }
+
+
+    /* =================================
+     * 截图 相关属性和定义
+     * ================================= */
+    in property <image> snapshot;
+
+    // 选区相关属性
+    property <length> x0;
+    property <length> y0;
+    property <length> x1;
+    property <length> y1;
+    property <length> left: min(root.x0, root.x1);
+    property <length> top: min(root.y0, root.y1);
+    property <length> right: max(root.x0, root.x1);
+    property <length> bottom: max(root.y0, root.y1);
+    property <bool> selected: false;
+    property <bool> dragging: root.drag-mode != 0;
+
+    property <int> drag-mode: 0; // 0=无操作，1=初次框选，2=移动，3~10=左上、上、右上、右、右下、下、左下、左
+
+    // 拖动开始时的选区边界
+    property <length> start-left;
+    property <length> start-top;
+    property <length> start-right;
+    property <length> start-bottom;
+
+    // 边框命中范围及最小选区尺寸
+    property <length> hit-size: 6px;
+    property <length> min-size: 2px;
+
+    // 0=取消，1=复制，2=保存，3=复制颜色值，4=固定到屏幕，5=文字识别
+    // 后四项为归一化选区边界
+    callback done(int, float, float, float, float);
+
+    in property <int> scroll-level;
+    callback scroll-request();
+    callback selected-screen();
+
+    // 重置选区坐标及交互状态，恢复初始截图模式并获取键盘焦点
+    public function reset() {
+        root.text-editing = false;
+        root.edit-text = "";
+        root.drawing = false;
+        root.active-tool = 0;
+        root.reset-edit();
+        root.selected = false;
+        root.drag-mode = 0;
+        root.x0 = 0px;
+        root.x1 = 0px;
+        root.y0 = 0px;
+        root.y1 = 0px;
+        keys.focus();
+    }
+
+    // 结束截图操作，根据操作类型传递归一化选区坐标，执行取消、复制或保存
+    public function finish(action: int) {
+        if action == 1 || action == 2 || action == 4 || action == 5 {
+            root.finish-text();
+        } else {
+            root.text-editing = false;
+            root.edit-text = "";
+        }
+
+        if root.drawing {
+            root.draw-event(3, 0, 0);
+            root.drawing = false;
+        }
+        if action == 0 || action == 3 || root.selected {
+            root.done(action, root.crop-left, root.crop-top, root.crop-right, root.crop-bottom);
+        }
+    }
+
+    // 检测鼠标所在区域，判断当前操作为初次框选、移动、八方向缩放或无操作
+    pure function hit-test(mx: length, my: length) -> int {
+        if !root.selected {
+            return 1;
+        }
+
+        // 排除选区边框以外的区域
+        if mx < root.left - root.hit-size || mx > root.right + root.hit-size || my < root.top - root.hit-size || my > root.bottom + root.hit-size {
+            return 0;
+        }
+
+        // 四个角落
+        if abs(mx - root.left) <= root.hit-size && abs(my - root.top) <= root.hit-size {
+            return 3;
+        }
+        if abs(mx - root.right) <= root.hit-size && abs(my - root.top) <= root.hit-size {
+            return 5;
+        }
+        if abs(mx - root.right) <= root.hit-size && abs(my - root.bottom) <= root.hit-size {
+            return 7;
+        }
+        if abs(mx - root.left) <= root.hit-size && abs(my - root.bottom) <= root.hit-size {
+            return 9;
+        }
+
+        // 上下边框的中心
+        if abs(mx - (root.left + root.right) / 2) <= root.hit-size {
+            if abs(my - root.top) <= root.hit-size {
+                return 4;
+            }
+            if abs(my - root.bottom) <= root.hit-size {
+                return 8;
+            }
+        }
+
+        // 左右边框的中心
+        if abs(my - (root.top + root.bottom) / 2) <= root.hit-size {
+            if abs(mx - root.right) <= root.hit-size {
+                return 6;
+            }
+            if abs(mx - root.left) <= root.hit-size {
+                return 10;
+            }
+        }
+
+        // 其余边框位置用于移动选区
+        if abs(mx - root.left) <= root.hit-size || abs(mx - root.right) <= root.hit-size || abs(my - root.top) <= root.hit-size || abs(my - root.bottom) <= root.hit-size {
+            return 2;
+        }
+
+        // 选区内部不执行任何操作
+        return 0;
+    }
+
+    // 根据拖动模式及鼠标偏移量实时更新选区坐标，并限制选区尺寸和屏幕边界
+    function update-selection(dx: length, dy: length) {
+
+        if root.drag-mode == 0 { return; }
+
+        // 初次框选
+        if root.drag-mode == 1 {
+            root.x1 = max(0px, min(root.x0 + dx, root.width));
+            root.y1 = max(0px, min(root.y0 + dy, root.height));
+            return;
+        }
+
+        // 整体移动，保持选区尺寸不变
+        if root.drag-mode == 2 {
+            root.x0 = max(0px, min(root.start-left + dx, root.width - (root.start-right - root.start-left)));
+            root.y0 = max(0px, min(root.start-top + dy, root.height - (root.start-bottom - root.start-top)));
+            root.x1 = root.x0 + root.start-right - root.start-left;
+            root.y1 = root.y0 + root.start-bottom - root.start-top;
+            return;
+        }
+
+        // 调整左边界
+        if root.drag-mode == 3 || root.drag-mode == 9 || root.drag-mode == 10 {
+            root.x0 = max(0px, min(root.start-left + dx, root.start-right - root.min-size));
+        }
+        // 调整右边界
+        if root.drag-mode == 5 || root.drag-mode == 6 || root.drag-mode == 7 {
+            root.x1 = min(root.width, max(root.start-right + dx, root.start-left + root.min-size));
+        }
+        // 调整上边界
+        if root.drag-mode == 3 || root.drag-mode == 4 || root.drag-mode == 5 {
+            root.y0 = max(0px, min(root.start-top + dy, root.start-bottom - root.min-size));
+        }
+        // 调整下边界
+        if root.drag-mode == 7 || root.drag-mode == 8 || root.drag-mode == 9 {
+            root.y1 = min(root.height, max(root.start-bottom + dy, root.start-top + root.min-size));
+        }
+    }
+
+    // 水印渲染层
+    if root.watermark-mask: Rectangle {
+        x: 0px;
+        y: 0px;
+        z: 100;
+        width: root.width;
+        height: root.height;
+        background: #ffffff;
+        clip: true;
+
+        Text {
+            x: 2px;
+            y: 2px;
+            width: root.watermark-text-width * 1px;
+            height: root.watermark-text-height * 1px;
+            text: root.watermark-text;
+            font-family: root.font-name;
+            font-size: root.watermark-size * 1px;
+            font-weight: 400;
+            color: #000000;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            wrap: no-wrap;
+        }
+    }
+
+    // 快捷键顺序与 settings 中的配置一致，文本编辑时保留输入框自身的按键处理。
+    public function shortcut(index: int) -> bool {
+        if TextInputInterface.text-input-focused {
+            if root.text-editing && (index == 11 || index == 8) {
+                root.finish-text();
+                return true;
+            }
+            return false;
+        }
+        if index == 4 { root.finish(1); }
+        if index == 5 { root.finish(2); }
+        if index == 6 { root.finish(4); }
+        if index == 7 && root.can-undo && !root.drawing { root.undo-edit(); }
+        if index == 8 { root.finish(0); }
+        if index == 9 && root.active-tool == 0 { root.rgb-mode = !root.rgb-mode; }
+        if index == 10 && root.tracking {
+            root.sample-pixel(root.sample-u, root.sample-v);
+            root.copy-color(root.color-value);
+        }
+        return index != 11;
+    }
+
+    forward-focus: keys;
+
+    keys := FocusScope {
+        width: 100%;
+        height: 100%;
+        visible: !root.watermark-mask;
+        focus-on-click: false;
+
+        // 窗口截图
+        Image {
+            width: 100%;
+            height: 100%;
+            source: root.snapshot;
+            image-fit: fill;
+        }
+
+        // 合成截图时保留此层
+        Rectangle {
+            x: root.left;
+            y: root.top;
+            width: max(0px, root.right - root.left);
+            height: max(0px, root.bottom - root.top);
+            background: transparent;
+            clip: true;
+
+            Path {
+                x: -root.left;
+                y: -root.top;
+                width: root.width;
+                height: root.height;
+
+                viewbox-width: max(1, root.canvas-width);
+                viewbox-height: max(1, root.canvas-height);
+                fit: fill;
+
+                commands: root.ink-path;
+                stroke: root.ink-stroke;
+                fill: root.ink-fill;
+                stroke-width: root.ink-width * 1px;
+                stroke-line-cap: round;
+                stroke-line-join: round;
+            }
+
+            for label in root.ink-labels: Text {
+                x: label.x * 1px - root.left;
+                y: label.y * 1px - root.top;
+                width: label.width * 1px;
+                height: label.height * 1px;
+
+                text: label.text;
+                color: label.color;
+                font-size: label.size * 1px;
+                font-family: label.family;
+                font-weight: label.bold ? 700 : 400;
+                font-italic: label.italic;
+
+                horizontal-alignment: label.center ? TextHorizontalAlignment.center : TextHorizontalAlignment.left;
+                vertical-alignment: label.center ? TextVerticalAlignment.center : TextVerticalAlignment.top;
+                wrap: no-wrap;
+                overflow: clip;
+            }
+        }
+
+        // 四块遮罩只覆盖选区外
+        Rectangle { // 上方遮罩
+            visible: !root.quick && !root.exporting;
+            x: 0px;
+            y: 0px;
+            width: root.width;
+            height: root.top;
+            background: Theme.selection-mask;
+        }
+
+        Rectangle { // 下方遮罩
+            visible: !root.quick && !root.exporting;
+            x: 0px;
+            y: root.bottom;
+            width: root.width;
+            height: root.height - root.bottom;
+            background: Theme.selection-mask;
+        }
+
+        Rectangle { // 左侧遮罩
+            visible: !root.quick && !root.exporting;
+            x: 0px;
+            y: root.top;
+            width: root.left;
+            height: root.bottom - root.top;
+            background: Theme.selection-mask;
+        }
+
+        Rectangle { // 右侧遮罩
+            visible: !root.quick && !root.exporting;
+            x: root.right;
+            y: root.top;
+            width: root.width - root.right;
+            height: root.bottom - root.top;
+            background: Theme.selection-mask;
+        }
+
+        // 选取边框 及 拖拽点
+        Rectangle {
+            visible: (root.dragging || root.selected) && !root.exporting;
+            x: root.left;
+            y: root.top;
+            width: root.right - root.left;
+            height: root.bottom - root.top;
+            background: transparent;
+            border-width: 1px;
+            border-color: Theme.selection-border;
+        }
+
+        for i in 8: Rectangle {
+            visible: root.selected && !root.exporting;
+            width: 6px;
+            height: 6px;
+            background: white;
+            border-color: Theme.selection-border;
+            border-width: 1px;
+            x: (i == 0 || i == 6 || i == 7 ? root.left : i == 1 || i == 5 ? (root.left + root.right) / 2 : root.right) - self.width / 2;
+            y: (i == 0 || i == 1 || i == 2 ? root.top : i == 3 || i == 7 ? (root.top + root.bottom) / 2 : root.bottom) - self.height / 2;
+        }
+
+        // 水平辅助线
+        Rectangle {
+            visible: root.tracking && root.show-guides;
+            x: 0px;
+            y: capture-area.mouse-y;
+            width: root.width;
+            height: 1px;
+            background: Theme.selection-border.with-alpha(0.5);
+        }
+        // 垂直辅助线
+        Rectangle {
+            visible: root.tracking && root.show-guides;
+            x: capture-area.mouse-x;
+            y: 0px;
+            width: 1px;
+            height: root.height;
+            background: Theme.selection-border.with-alpha(0.5);
+        }
+
+        // 文字编辑框
+        Rectangle {
+            visible: root.text-editing && !root.exporting;
+
+            x: root.edit-x;
+            y: root.edit-y;
+            width: max(1px, root.right - root.edit-x);
+            height: max(1px, min(root.bottom - root.edit-y, max(root.text-size * 1.5px, text-editor.preferred-height)));
+
+            background: #ffffffb0;
+            border-width: 1px;
+            border-color: Theme.selection-border;
+            clip: true;
+
+            text-editor := TextInput {
+                width: 100%;
+                height: 100%;
+                enabled: root.text-editing;
+
+                text <=> root.edit-text;
+                color: root.pen-color;
+                font-size: root.text-size * 1px;
+                font-family: root.font-name;
+                font-weight: root.text-bold ? 700 : 400;
+                font-italic: root.text-italic;
+
+                vertical-alignment: TextVerticalAlignment.top;
+                wrap: no-wrap;
+                single-line: false;
+
+                key-pressed(e) => {
+                    if e.text == Key.Escape {
+                        root.finish-text();
+                        return EventResult.accept;
+                    }
+                    return EventResult.reject;
+                }
+            }
+        }
+
+        capture-area := TouchArea {
+            x: 0px;
+            y: 0px;
+            width: 100%;
+            height: 100%;
+
+            property <int> cursor-mode: root.drag-mode != 0 ? root.drag-mode : root.hit-test(self.mouse-x, self.mouse-y);
+            property <bool> inside-selection: root.selected && self.mouse-x >= root.left && self.mouse-x <= root.right && self.mouse-y >= root.top && self.mouse-y <= root.bottom;
+
+            // 根据鼠标所在位置动态切换光标
+            mouse-cursor: root.active-tool != 0 && self.cursor-mode == 0 && self.inside-selection
+                ? (root.active-tool == 5 ? MouseCursor.text : MouseCursor.crosshair)
+                : self.cursor-mode == 1 ? MouseCursor.crosshair :
+                self.cursor-mode == 2 ? MouseCursor.move :
+                self.cursor-mode == 3 ? MouseCursor.nwse-resize :
+                self.cursor-mode == 4 ? MouseCursor.ns-resize :
+                self.cursor-mode == 5 ? MouseCursor.nesw-resize :
+                self.cursor-mode == 6 ? MouseCursor.ew-resize :
+                self.cursor-mode == 7 ? MouseCursor.nwse-resize :
+                self.cursor-mode == 8 ? MouseCursor.ns-resize :
+                self.cursor-mode == 9 ? MouseCursor.nesw-resize :
+                self.cursor-mode == 10 ? MouseCursor.ew-resize :
+                MouseCursor.default;
+
+            // 处理鼠标按下、松开及中断事件，管理选区创建、移动和缩放状态
+            pointer-event(e) => {
+                // 右键取消截图
+                if e.kind == PointerEventKind.down && e.button == PointerEventButton.right {
+                    root.finish(0);
+                    return;
+                }
+                if root.drawing && e.kind == PointerEventKind.cancel {
+                    root.draw-event(3, 0, 0);
+                    root.drawing = false;
+                    return;
+                }
+                if root.drawing && e.kind == PointerEventKind.up && e.button == PointerEventButton.left {
+                    root.draw-event(2, self.mouse-x / root.width, self.mouse-y / root.height);
+                    root.drawing = false;
+                    return;
+                }
+
+                // 鼠标按下
+                if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                    root.finish-text();
+                    keys.focus();
+
+                    // 边框仍交给原有移动/缩放逻辑
+                    if root.active-tool != 0 && self.inside-selection && root.hit-test(self.mouse-x, self.mouse-y) == 0 {
+
+                        if root.active-tool == 5 {
+                            root.edit-x = self.mouse-x;
+                            root.edit-y = self.mouse-y;
+                            root.edit-text = "";
+                            root.text-editing = true;
+                            text-editor.focus();
+                        } else if root.active-tool != 7 {
+                            root.drawing = true;
+                            root.draw-event(0, self.mouse-x / root.width, self.mouse-y / root.height);
+                        }
+                        return;
+                    }
+                    root.drag-mode = root.hit-test(self.mouse-x, self.mouse-y);
+                    if root.drag-mode == 0 {
+                        return;
+                    }
+                    if root.drag-mode == 1 {
+                        // 创建新的选区
+                        root.x0 = max(0px, min(self.mouse-x, root.width));
+                        root.y0 = max(0px, min(self.mouse-y, root.height));
+                        root.x1 = root.x0;
+                        root.y1 = root.y0;
+                    } else {
+                        // 保存拖动之前的选区边界
+                        root.start-left = root.left;
+                        root.start-top = root.top;
+                        root.start-right = root.right;
+                        root.start-bottom = root.bottom;
+
+                        // 统一坐标方向
+                        root.x0 = root.start-left;
+                        root.y0 = root.start-top;
+                        root.x1 = root.start-right;
+                        root.y1 = root.start-bottom;
+                    }
+                }
+
+                // 鼠标松开
+                if e.kind == PointerEventKind.up && e.button == PointerEventButton.left && root.drag-mode != 0 {
+                    root.update-selection(self.mouse-x - self.pressed-x, self.mouse-y - self.pressed-y);
+                    let first = !root.selected;
+                    root.selected = root.right - root.left >= root.min-size && root.bottom - root.top >= root.min-size;
+                    root.drag-mode = 0;
+                    if !root.selected {
+                        root.reset();
+                    } else if first {
+                        root.selected-screen();
+                        if root.quick { root.finish(5); }
+                    }
+                }
+
+                // 鼠标事件中断
+                if e.kind == PointerEventKind.cancel {
+                    root.drag-mode = 0;
+                    if !root.selected {
+                        root.reset();
+                    }
+                }
+            }
+
+            // 根据鼠标实时移动的偏移量更新选区位置及大小
+            moved => {
+                if root.drawing {
+                    root.draw-event(1, self.mouse-x / root.width, self.mouse-y / root.height);
+                    return;
+                }
+                if root.dragging {
+                    root.update-selection(self.mouse-x - self.pressed-x, self.mouse-y - self.pressed-y);
+                }
+            }
+
+            // 接收滚轮事件，避免辅助线和放大镜消失
+            scroll-event(e) => {
+                return EventResult.accept;
+            }
+        }
+
+        // 一级工具栏
+        toolbar := ToolBar {
+            visible: root.selected && !root.dragging && !root.exporting;
+            limit-width: root.width;
+
+            // 工具栏与选区右侧对齐，自动避让屏幕边缘
+            x: max(0px, min(root.right - self.width, root.width - self.width));
+            y: root.bars-y;
+
+            // 标注工具
+            for item in [
+                { id: 1, tip: "矩形", path: "M4 4 H20 V20 H4 Z" },
+                { id: 2, tip: "圆形 / 椭圆", path: "M21 12 A9 7 0 1 0 3 12 A9 7 0 1 0 21 12 Z" },
+                { id: 3, tip: "铅笔", path: "M3 16.5 L16.5 3 L21 7.5 L7.5 21 H3 Z M13 6.5 L17.5 11" },
+                { id: 4, tip: "箭头", path: "M4 20 L20 4 M9 4 H20 V15" },
+                { id: 5, tip: "文本", path: "M4 8.5 V5 H20 V8.5 M12 5 V21 M8 21 H16" },
+                {
+                    id: 6,
+                    tip: "序列号",
+                    path: "M21 12 A9 9 0 1 0 3 12 A9 9 0 1 0 21 12 Z M9 9 L12 7 V17 M9 17 H15"
+                },
+                {
+                    id: 7,
+                    tip: "水印",
+                    path: "M12 2 C9 5 4 10 4 15 A8 8 0 0 0 20 15 C20 10 15 5 12 2 Z"
+                },
+                {
+                    id: 8,
+                    tip: "马赛克",
+                    path: "M4 2 H9 V9 H2 V4 Q2 2 4 2 Z M15 2 H20 Q22 2 22 4 V9 H15 Z M9 9 H15 V15 H9 Z M2 15 H9 V22 H4 Q2 22 2 20 Z M15 15 H22 V20 Q22 22 20 22 H15 Z"
+                },
+                { id: 9, tip: "橡皮擦", path: "M2 15 L15 2 L23 10 L12 21 H8 Z M7 10 L15 18" }
+            ]: ToolButton {
+                exporting: root.exporting;
+                icon-filled: item.id == 8;
+                tip: item.tip;
+                commands: item.path;
+                checked: root.active-tool == item.id;
+                clicked => {
+                    root.select-tool(item.id);
+                }
+            }
+
+            ToolSeparator { }
+
+            // 撤销
+            ToolButton {
+                exporting: root.exporting;
+                tip: "撤销 (" + root.shortcuts[7] + ")";
+                commands: "M9 5 L3 11 L9 17 M3 11 H14 C21 11 21 21 14 21";
+                enabled: root.can-undo && !root.drawing;
+
+                clicked => {
+                    root.finish-text();
+                    root.undo-edit();
+                    keys.focus();
+                }
+            }
+
+            ToolSeparator { }
+
+            // 文字识别
+            ToolButton {
+                exporting: root.exporting;
+                tip: "文字识别";
+                commands: "M8 3 H3 V8 M16 3 H21 V8 M3 16 V21 H8 M21 16 V21 H16 M7 17 L12 6 L17 17 M9 13 H15";
+                clicked => { root.finish(5); }
+            }
+
+            // 长截图
+            ToolButton {
+                exporting: root.exporting;
+                tip: "长截图";
+                commands: "M7 3 H3 V9 M17 3 H21 V9 M3 15 V21 H7 M21 15 V21 H17 M12 4 V20 M8 8 L12 4 L16 8 M8 16 L12 20 L16 16";
+                clicked => { root.scroll-request(); }
+            }
+            // 录制屏幕
+            ToolButton {
+                exporting: root.exporting;
+                tip: "录制屏幕";
+                commands: "M2 5 H16 V19 H2 Z M16 10 L22 6 V18 L16 14 Z";
+                clicked => { root.record-request(); }
+            }
+
+            ToolSeparator { }
+
+            // 固定到屏幕
+            ToolButton {
+                exporting: root.exporting;
+                tip: "固定到屏幕 (" + root.shortcuts[6] + ")";
+                commands: "M14 3 L21 10 L16 13 L14 21 L3 10 L11 7 Z M8.5 15.5 L3 21";
+                clicked => { root.finish(4); }
+            }
+
+            // 复制截图
+            ToolButton {
+                exporting: root.exporting;
+                tip: "复制截图 (" + root.shortcuts[4] + ")";
+                commands: "M8 8 H21 V21 H8 Z M8 16 H3 V3 H16 V8";
+                clicked => { root.finish(1); }
+            }
+
+            // 保存截图
+            ToolButton {
+                exporting: root.exporting;
+                tip: "保存截图 (" + root.shortcuts[5] + ")";
+                commands: "M3 3 H17 L21 7 V21 H3 Z M7 3 V10 H16 V3 M7 21 V14 H17 V21";
+                clicked => { root.finish(2); }
+            }
+
+            ToolSeparator { }
+
+            // 重选区域
+            ToolButton {
+                exporting: root.exporting;
+                tip: "重选滚动截图";
+                stroke-width: 1.8px;
+                commands: "M6 1 V18 H23 M1 6 H18 V23";
+                clicked => { root.reset(); }
+            }
+
+            // 取消截图
+            ToolButton {
+                exporting: root.exporting;
+                tip: "取消 (" + root.shortcuts[8] + ")";
+                icon-color: Theme.danger;
+                stroke-width: 1.8px;
+                commands: "M5 5 L19 19 M19 5 L5 19";
+                clicked => { root.finish(0); }
+            }
+        }
+
+        // 二级工具栏
+        ToolBar {
+            horizontal-padding: 10px;
+            visible: root.selected && !root.dragging && root.active-tool != 0 && !root.exporting;
+            limit-width: root.width;
+            x: max(0px, min(root.right - self.width, root.width - self.width));
+            y: root.bars-y + 46px;
+
+            // 矩形、椭圆、铅笔、箭头
+            if root.active-tool >= 1 && root.active-tool <= 4: HorizontalLayout {
+                spacing: 16px;
+                alignment: start;
+                cross-axis-alignment: center;
+
+                ToolSpinBox {
+                    labelText: "线宽";
+                    minimum: 1;
+                    maximum: 32;
+                    value <=> root.line-width;
+                    enabled: !(root.active-tool <= 2 && root.filled);
+                }
+
+                if root.active-tool <= 2: ToolCheckBox {
+                    text: "填充";
+                    checked <=> root.filled;
+                }
+
+                if root.active-tool <= 2: ToolCheckBox {
+                    text: root.active-tool == 1 ? "正方形" : "正圆";
+                    checked <=> root.equal-sides;
+                }
+
+                if root.active-tool == 4: ToolCheckBox {
+                    text: "双向箭头";
+                    checked <=> root.double-arrow;
+                }
+            }
+
+            // 文字与序列号共用字号设置
+            if root.active-tool == 5 || root.active-tool == 6: ToolSpinBox {
+                labelText: "字号";
+                minimum: 8;
+                maximum: 96;
+                value <=> root.text-size;
+            }
+
+            if root.active-tool == 5: HorizontalLayout {
+                spacing: 4px;
+                cross-axis-alignment: center;
+
+                ToolButton {
+                    exporting: root.exporting;
+                    tip: "粗体";
+                    stroke-width: 2.4px;
+                    commands: "M7 4 V20 M7 4 H13 C20 4 20 12 13 12 H7 M7 12 H14 C21 12 21 20 14 20 H7";
+                    checked: root.text-bold;
+
+                    clicked => {
+                        root.text-bold = !root.text-bold;
+                    }
+                }
+
+                ToolButton {
+                    exporting: root.exporting;
+                    tip: "斜体";
+                    commands: "M10 4 H20 M4 20 H14 M15 4 L9 20";
+                    checked: root.text-italic;
+
+                    clicked => {
+                        root.text-italic = !root.text-italic;
+                    }
+                }
+
+                ToolComboBox {
+                    width: 160px;
+                    screen-height: root.height;
+                    bars-top: root.bars-y;
+                    bars-bottom: root.bars-y + root.bars-height;
+                    prefer-above: root.bars-y < root.top;
+                    model: root.font-list;
+                    current-index <=> root.font-index;
+                    selected(value) => {
+                        if root.text-editing { text-editor.focus(); }
+                        else { keys.focus(); }
+                    }
+                }
+            }
+
+            if root.active-tool == 6: HorizontalLayout {
+                spacing: 10px;
+                cross-axis-alignment: center;
+
+                // 额外间隔
+                Rectangle {
+                    width: 0px;
+                    background: transparent;
+                }
+
+                ToolComboBox {
+                    width: 70px;
+                    screen-height: root.height;
+                    bars-top: root.bars-y;
+                    bars-bottom: root.bars-y + root.bars-height;
+                    prefer-above: root.bars-y < root.top;
+                    model: ["1, 2, 3", "A, B, C"];
+                    current-index <=> root.serial-format;
+                }
+
+                ToolComboBox {
+                    width: 72px;
+                    screen-height: root.height;
+                    bars-top: root.bars-y;
+                    bars-bottom: root.bars-y + root.bars-height;
+                    prefer-above: root.bars-y < root.top;
+                    model: ["实心圆", "空心圆", "纯文字"];
+                    current-index <=> root.serial-style;
+                }
+            }
+
+            if root.active-tool == 7: HorizontalLayout {
+                spacing: 10px;
+                cross-axis-alignment: center;
+
+                LineEdit {
+                    width: 120px;
+                    placeholder-text: "水印内容";
+                    text <=> root.watermark-text;
+                }
+
+                ToolComboBox {
+                    width: 64px;
+                    screen-height: root.height;
+                    bars-top: root.bars-y;
+                    bars-bottom: root.bars-y + root.bars-height;
+                    prefer-above: root.bars-y < root.top;
+                    model: ["斜上", "斜下", "水平"];
+                    current-index <=> root.watermark-position;
+                }
+
+                ToolSpinBox {
+                    labelText: "字号";
+                    minimum: 8;
+                    maximum: 80;
+                    value <=> root.watermark-size;
+                }
+
+                ToolSpinBox {
+                    labelText: "不透明度";
+                    minimum: 5;
+                    maximum: 100;
+                    value <=> root.watermark-opacity;
+                }
+
+                ToolSpinBox {
+                    labelText: "间距";
+                    minimum: 8;
+                    maximum: 100;
+                    value <=> root.watermark-spacing;
+                }
+            }
+            if root.active-tool == 7: ToolButton {
+                exporting: root.exporting;
+                tip: "应用水印";
+                commands: "M4 12 L10 18 L21 5";
+                enabled: root.watermark-text != "";
+
+                clicked => {
+                    root.apply-watermark();
+                    keys.focus();
+                }
+            }
+
+            if root.active-tool == 8 || root.active-tool == 9: HorizontalLayout {
+                spacing: 10px;
+                cross-axis-alignment: center;
+
+                ToolComboBox {
+                    width: 78px;
+                    screen-height: root.height;
+                    bars-top: root.bars-y;
+                    bars-bottom: root.bars-y + root.bars-height;
+                    prefer-above: root.bars-y < root.top;
+                    model: ["画笔", "矩形"];
+                    current-index <=> root.effect-shape;
+                }
+
+                ToolSpinBox {
+                    labelText: "粗细";
+                    minimum: 2;
+                    maximum: 160;
+                    value <=> root.brush-size;
+                    enabled: root.effect-shape == 0;
+                }
+
+                if root.active-tool == 8: HorizontalLayout {
+                    spacing: 10px;
+                    cross-axis-alignment: center;
+
+                    ToolComboBox {
+                        width: 86px;
+                        screen-height: root.height;
+                        bars-top: root.bars-y;
+                        bars-bottom: root.bars-y + root.bars-height;
+                        prefer-above: root.bars-y < root.top;
+                        model: ["马赛克", "模糊"];
+                        current-index <=> root.mosaic-mode;
+                    }
+
+                    ToolSpinBox {
+                        labelText: "强度";
+                        minimum: 2;
+                        maximum: 48;
+                        value <=> root.effect-strength;
+                    }
+                }
+            }
+
+            if root.active-tool >= 1 && root.active-tool <= 7: ToolSeparator {
+                _width: 17px;
+            }
+            if root.active-tool >= 1 && root.active-tool <= 7: ColorStrip {
+                value <=> root.pen-color;
+            }
+        }
+
+        // 局部放大镜
+        magnifier := Rectangle {
+            visible: root.magnifier-active && root.magnifier-ready;
+
+            width: 151px;
+            height: 213px;
+
+            property <length> offset: 18px;
+
+            // 水平方向自动避让屏幕边缘
+            x: max(0px, min(
+                root.width - self.width,
+                capture-area.mouse-x + self.offset + self.width <= root.width
+                ? capture-area.mouse-x + self.offset
+                : capture-area.mouse-x - self.offset - self.width));
+
+            // 垂直方向自动避让屏幕边缘
+            y: max(0px, min(
+                root.height - self.height,
+                capture-area.mouse-y + self.offset + self.height <= root.height
+                ? capture-area.mouse-y + self.offset
+                : capture-area.mouse-y - self.offset - self.height));
+
+            background: transparent;
+
+            // 独立放大镜区域
+            Rectangle {
+                x: 7px;
+                y: 7px;
+                width: 137px;
+                height: 137px;
+                background: #202124;
+                border-color: #888888;
+                border-width: 1px;
+
+                Image {
+                    x: 1px;
+                    y: 1px;
+                    width: 135px;
+                    height: 135px;
+                    source: root.magnifier-image;
+                    image-fit: fill;
+                    image-rendering: pixelated;
+                }
+
+                // 中心像素边框
+                Rectangle {
+                    x: 64px;
+                    y: 64px;
+                    width: 9px;
+                    height: 9px;
+                    background: transparent;
+                    border-width: 1px;
+                    border-color: root.pixel-color.red * 0.299 + root.pixel-color.green * 0.587 + root.pixel-color.blue * 0.114 > 128 ? black : white;
+                }
+            }
+
+            // 独立半透明文字区域
+            Rectangle {
+                x: 7px;
+                y: 151px;
+                width: 137px;
+                height: 62px;
+                background: #202124B3;
+                border-radius: 4px;
+
+                // 第一行：颜色方块和颜色值
+                HorizontalLayout {
+                    x: 0px;
+                    y: 2px;
+                    width: parent.width;
+                    height: 18px;
+                    alignment: center;
+                    cross-axis-alignment: center;
+                    spacing: 6px;
+
+                    Rectangle {
+                        width: 12px;
+                        height: 12px;
+                        background: root.pixel-color;
+                        border-width: 1px;
+                        border-color: #aaaaaa;
+                    }
+
+                    ToolText {
+                        text: root.color-value;
+                        color: white;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                    }
+                }
+
+                // 第二行
+                Text {
+                    x: 0px;
+                    y: 22px;
+                    width: parent.width;
+                    height: 18px;
+                    text: root.shortcuts[9] + "：切换颜色格式";
+                    overflow: elide;
+                    color: white;
+                    font-size: 12px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+
+                // 第三行
+                Text {
+                    x: 0px;
+                    y: 42px;
+                    width: parent.width;
+                    height: 18px;
+                    text: root.shortcuts[10] + "：复制颜色值";
+                    overflow: elide;
+                    color: white;
+                    font-size: 12px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+}

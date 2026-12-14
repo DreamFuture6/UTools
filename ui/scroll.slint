@@ -1,0 +1,256 @@
+import {
+    ToolBar,
+    ToolSeparator,
+    ToolText,
+    ToolButton,
+    ToolComboBox,
+} from "controls.slint";
+import { Theme } from "theme.slint";
+
+// 遮罩、选框、预览：整个窗口由 Rust 设置为鼠标穿透
+export component ScrollOverlay inherits Window {
+    title: "UTools 长截图";
+    no-frame: true;
+    always-on-top: true;
+    resize-border-width: 0px;
+    background: transparent;
+    min-width: 1px;
+    min-height: 1px;
+
+    // 窗口内逻辑坐标
+    in property <float> region-x;
+    in property <float> region-y;
+    in property <float> region-width;
+    in property <float> region-height;
+
+    in property <image> preview;
+    in property <float> preview-x;
+    in property <float> preview-width;
+    in property <float> preview-height;
+    in property <bool> has-preview: false;
+    in property <bool> matched: false;
+    in property <bool> running: false;
+
+    // 当前画面相对于完整长图的归一化矩形
+    in property <float> view-x;
+    in property <float> view-y;
+    in property <float> view-width: 1;
+    in property <float> view-height: 1;
+
+    // 上方遮罩
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: max(0px, root.region-y * 1px);
+        background: Theme.selection-mask;
+    }
+
+    // 下方遮罩
+    Rectangle {
+        x: 0px;
+        y: (root.region-y + root.region-height) * 1px;
+        width: root.width;
+        height: max(0px, root.height - self.y);
+        background: Theme.selection-mask;
+    }
+
+    // 左侧遮罩
+    Rectangle {
+        x: 0px;
+        y: root.region-y * 1px;
+        width: max(0px, root.region-x * 1px);
+        height: root.region-height * 1px;
+        background: Theme.selection-mask;
+    }
+
+    // 右侧遮罩
+    Rectangle {
+        x: (root.region-x + root.region-width) * 1px;
+        y: root.region-y * 1px;
+        width: max(0px, root.width - self.x);
+        height: root.region-height * 1px;
+        background: Theme.selection-mask;
+    }
+
+    // 边框向选区外扩展，避免进入实际采集像素
+    selection-border := Rectangle {
+        x: root.region-x * 1px - 3px;
+        y: root.region-y * 1px - 3px;
+        width: root.region-width * 1px + 6px;
+        height: root.region-height * 1px + 6px;
+        background: transparent;
+        border-width: 3px;
+        border-color: Theme.region-border;
+    }
+
+    // 完整长图预览
+    if root.has-preview: Rectangle {
+        x: root.preview-x * 1px;
+        y: selection-border.y + selection-border.height - self.height;
+        width: root.preview-width * 1px;
+        height: root.preview-height * 1px;
+        background: transparent;
+
+        Image {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            source: root.preview;
+            image-fit: fill;
+        }
+
+        // 完整长图边框：匹配失败时变为橙色
+        Rectangle {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            background: transparent;
+            border-width: 3px;
+            border-color: root.matched ? Theme.region-border : Theme.warning;
+        }
+
+        // 当前画面位置框
+        if root.matched: Rectangle {
+            x: root.view-x * parent.width;
+            y: root.view-y * parent.height;
+            width: root.view-width * parent.width;
+            height: root.view-height * parent.height;
+            background: transparent;
+            border-width: 3px;
+            border-color: root.running ? Theme.scroll-running : Theme.danger;
+        }
+    }
+}
+
+export component ScrollToolbar inherits Window {
+    title: "UTools 长截图工具栏";
+    no-frame: true;
+    always-on-top: true;
+    resize-border-width: 0px;
+    background: transparent;
+    width: toolbar.width;
+    height: 40px;
+
+    in property <int> image-width;
+    in property <int> image-height;
+    in property <bool> horizontal: false;
+    in property <bool> running: false;
+    in property <bool> can-crop: false;
+    in property <bool> can-export: false;
+    in property <bool> busy: false;
+    in property <float> available-width: 10000;
+
+    out property <float> content-width: toolbar.width / 1px;
+    out property <[string]> directions: ["垂直滚动", "水平滚动"];
+
+    // 0取消，1复制，2保存，4贴图，5开始/停止，6裁前，7裁后
+    callback action(int);
+    callback direction-request(float, float);
+
+    toolbar := ToolBar {
+        limit-width: root.available-width * 1px;
+
+        ToolText {
+            width: 130px;
+            text: root.image-width + " × " + root.image-height;
+            font-size: 12px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+
+        direction := ToolComboBox {
+            width: 90px;
+            model: root.directions;
+            tip: "选择滚动方向";
+            current-index: root.horizontal ? 1 : 0;
+            enabled: !root.busy;
+            menu-request => {
+                root.direction-request(
+                    direction.absolute-position.x / 1px,
+                    (direction.absolute-position.y + direction.height) / 1px);
+            }
+        }
+
+        ToolSeparator { }
+
+        ToolButton {
+            tip: root.horizontal ? "裁剪左侧" : "裁剪上方";
+            commands: root.horizontal
+                ? "M12 3 H21 V21 H12 M2.5 8 A2.5 2.5 0 1 0 7.5 8 A2.5 2.5 0 1 0 2.5 8 M2.5 16 A2.5 2.5 0 1 0 7.5 16 A2.5 2.5 0 1 0 2.5 16 M7 10 L16 18 M7 14 L16 6"
+                : "M3 12 V21 H21 V12 M5.5 5 A2.5 2.5 0 1 0 10.5 5 A2.5 2.5 0 1 0 5.5 5 M13.5 5 A2.5 2.5 0 1 0 18.5 5 A2.5 2.5 0 1 0 13.5 5 M10 7 L18 16 M14 7 L6 16";
+            enabled: root.can-crop && !root.busy;
+            exporting: root.busy;
+            clicked => { root.action(6); }
+        }
+
+        ToolButton {
+            tip: root.horizontal ? "裁剪右侧" : "裁剪下方";
+            commands: root.horizontal
+                ? "M12 3 H3 V21 H12 M16.5 8 A2.5 2.5 0 1 0 21.5 8 A2.5 2.5 0 1 0 16.5 8 M16.5 16 A2.5 2.5 0 1 0 21.5 16 A2.5 2.5 0 1 0 16.5 16 M17 10 L8 18 M17 14 L8 6"
+                : "M3 12 V3 H21 V12 M5.5 19 A2.5 2.5 0 1 0 10.5 19 A2.5 2.5 0 1 0 5.5 19 M13.5 19 A2.5 2.5 0 1 0 18.5 19 A2.5 2.5 0 1 0 13.5 19 M10 17 L18 8 M14 17 L6 8";
+            enabled: root.can-crop && !root.busy;
+            exporting: root.busy;
+            clicked => { root.action(7); }
+        }
+
+        ToolSeparator { }
+
+        ToolButton {
+            tip: "固定到屏幕";
+            commands: "M14 3 L21 10 L16 13 L14 21 L3 10 L11 7 Z M8.5 15.5 L3 21";
+            enabled: root.can-export && !root.busy;
+            exporting: root.busy;
+            clicked => { root.action(4); }
+        }
+
+        ToolButton {
+            tip: "复制截图";
+            commands: "M8 8 H21 V21 H8 Z M8 16 H3 V3 H16 V8";
+            enabled: root.can-export && !root.busy;
+            exporting: root.busy;
+            clicked => { root.action(1); }
+        }
+
+        ToolButton {
+            tip: "保存截图";
+            commands: "M3 3 H17 L21 7 V21 H3 Z M7 3 V10 H16 V3 M7 21 V14 H17 V21";
+            enabled: root.can-export && !root.busy;
+            exporting: root.busy;
+            clicked => { root.action(2); }
+        }
+
+        ToolSeparator { }
+
+        ToolButton {
+            tip: root.running ? "停止采集" : "开始采集";
+            enabled: !root.busy;
+            commands: root.running
+                ? "M7 4 H17 Q20 4 20 7 V17 Q20 20 17 20 H7 Q4 20 4 17 V7 Q4 4 7 4 Z"
+                : "M7 4 L21 12 L7 20 Z";
+            icon-color: root.running ? Theme.danger : Theme.start;
+            exporting: root.busy;
+            clicked => { root.action(5); }
+        }
+
+        // 重选区域
+        ToolButton {
+            tip: "重选区域";
+            stroke-width: 1.8px;
+            commands: "M3 3 V10 H10 M3.5 10 A9 9 0 1 1 5.6 18.4";
+            icon-color: Theme.retry;
+            exporting: root.busy;
+            clicked => { root.action(8); }
+        }
+
+        ToolButton {
+            tip: "取消";
+            commands: "M5 5 L19 19 M19 5 L5 19";
+            icon-color: Theme.danger;
+            exporting: root.busy;
+            clicked => { root.action(0); }
+        }
+    }
+}

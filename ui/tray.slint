@@ -1,0 +1,50 @@
+export component AppTray inherits SystemTrayIcon {
+    icon: @image-url("../assets/icon.png");
+    tooltip: "UTools";
+
+    callback capture(bool);
+    callback reopen-last-pin();
+    callback hotkey(int, bool);
+
+    callback capture-request(bool);
+    callback settings-request();
+    callback exit-request();
+    callback close-all-request();
+    callback clear-history-request();
+
+    Menu {
+        MenuItem {
+            title: "截图";
+            activated => { root.capture-request(false); }
+        }
+
+        MenuItem {
+            title: "关闭所有贴图";
+            activated => { root.close-all-request(); }
+        }
+
+        MenuItem {
+            title: "清除记录";
+            activated => { root.clear-history-request(); }
+        }
+
+        MenuSeparator { }
+
+        MenuItem {
+            title: "文字识别";
+            activated => { root.capture-request(true); }
+        }
+
+        MenuSeparator { }
+
+        MenuItem {
+            title: "配置";
+            activated => { root.settings-request(); }
+        }
+
+        MenuItem {
+            title: "退出";
+            activated => { root.exit-request(); }
+        }
+    }
+}

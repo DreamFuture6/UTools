@@ -1,0 +1,41 @@
+# Rust / Cargo 构建产物
+/target/
+**/*.rs.bk
+
+# 应用运行时数据
+/settings.json
+/cache/
+/instance.lock
+
+# OCR 模型（实现按需下载后取消注释）
+# /assets/ocr/
+
+# 发布产物
+/dist/
+/release/
+*.exe
+*.pdb
+*.msi
+
+# 临时文件和日志
+*.log
+*.tmp
+*.part
+*.bak
+
+# IDE
+/.idea/
+/.vs/
+/.vscode/*
+!/.vscode/settings.json
+!/.vscode/extensions.json
+
+# 操作系统
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# 其他版本控制系统
+/.jj/
+/.hg/
+/.pijul/

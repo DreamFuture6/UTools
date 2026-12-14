@@ -1,0 +1,618 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+
+
+// 按下按钮时先结束当前输入，保留输入框自身的点击和选字行为。
+export component ClickArea inherits TouchArea {
+    mouse-cursor: pointer;
+
+    idle := FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+    }
+
+    pointer-event(e) => {
+        if e.kind == PointerEventKind.down && TextInputInterface.text-input-focused { idle.focus(); }
+    }
+}
+
+// 公共文字组件
+export component ToolText inherits Text {
+    color: Theme.foreground;
+}
+
+// 单行工具栏和录屏预览共用的面板样式
+export component ToolPanel inherits Rectangle {
+    background: Theme.toolbar-background;
+    border-radius: 5px;
+    border-width: 1px;
+    border-color: Theme.border;
+    drop-shadow-color: Theme.shadow;
+    drop-shadow-blur: 8px;
+    drop-shadow-offset-y: 2px;
+
+    // 拦截空白区域及禁用按钮下方的鼠标事件
+    ClickArea {
+        mouse-cursor: default;
+    }
+}
+
+// 工具栏，内容超过屏幕宽度时可以横向滚动
+export component ToolBar inherits ToolPanel {
+    in property <length> limit-width: 10000px;
+    in property <length> horizontal-padding: 4px;
+
+    width: min(row.preferred-width, root.limit-width);
+    height: 40px;
+
+    Flickable {
+        width: 100%;
+        height: 100%;
+
+        row := HorizontalLayout {
+            width: self.preferred-width;
+            height: 40px;
+            padding-top: 4px;
+            padding-bottom: 4px;
+            padding-left: root.horizontal-padding;
+            padding-right: root.horizontal-padding;
+            spacing: 4px;
+            alignment: center;
+            cross-axis-alignment: center;
+            @children
+        }
+    }
+}
+
+// 自定义SpinBox控件
+export component ToolSpinBox inherits Rectangle {
+    in property <int> minimum: 0;
+    in property <int> maximum: 100;
+    in property <int> step-size: 1;
+    in property <bool> commit-on-finish: false;
+    callback committed(int);
+    in property <bool> enabled: true;
+    in property <bool> read-only: false;
+    in property <string> labelText: "";
+    // 倍速以十分之一为单位，保留现有整数双向绑定
+    in property <bool> tenths: false;
+
+    in-out property <int> value: root.minimum;
+
+    in property <length> input-width: 64px;
+    in property <length> label-spacing: 5px;
+
+    property <length> label-offset: root.labelText == "" ? 0px : label.preferred-width + root.label-spacing;
+    property <bool> can-edit: root.enabled && !root.read-only;
+
+    preferred-width: root.label-offset + root.input-width;
+    height: 30px;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    background: transparent;
+
+    pure function display-value() -> string {
+        return root.tenths ? floor(root.value / 10) + "." + mod(root.value, 10) : "" + root.value;
+    }
+
+    pure function parse-value(text: string) -> int {
+        return root.tenths ? round(text.to-float() * 10) : text.to-float();
+    }
+
+    function update-value(v: int) {
+        if root.can-edit {
+            let next = clamp(v, root.minimum, root.maximum);
+            if root.commit-on-finish {
+                let snapped = root.minimum + round((next - root.minimum) / root.step-size) * root.step-size;
+                if snapped != root.value { root.committed(snapped); }
+            } else {
+                root.value = next;
+            }
+        }
+        editor.text = root.display-value();
+    }
+
+    changed value => {
+        if !editor.has-focus {
+            editor.text = root.display-value();
+        }
+    }
+
+    // 标签
+    label := ToolText {
+        text: root.labelText;
+        x: 0px;
+        y: (root.height - self.height) / 2;
+        width: self.preferred-width;
+        height: self.preferred-height;
+    }
+
+    field := Rectangle {
+        x: root.label-offset;
+        y: 0px;
+        width: root.width - root.label-offset;
+        height: root.height;
+
+        background: Theme.toolbar-background;
+        border-color: Theme.border;
+        border-width: 1px;
+        border-radius: 4px;
+        clip: true;
+
+        // 数字输入框
+        editor := TextInput {
+            x: 4px;
+            y: 0px;
+            width: field.width - 28px;
+            height: root.height;
+
+            text: root.display-value();
+            font-size: 14px;
+            color: root.enabled ? Theme.foreground : Theme.icon-disabled;
+
+            horizontal-alignment: center;
+            vertical-alignment: center;
+
+            input-type: root.tenths ? InputType.decimal : InputType.number;
+            single-line: true;
+            enabled: root.enabled;
+            read-only: root.read-only;
+
+            accepted => {
+                if self.text.is-float() { root.update-value(root.parse-value(self.text)); }
+                else { self.text = root.display-value(); }
+            }
+
+            edited => {
+                if !root.commit-on-finish && self.text.is-float() {
+                    let n = root.parse-value(self.text);
+                    if n >= root.minimum && n <= root.maximum { root.value = n; }
+                }
+            }
+
+            changed has-focus => {
+                if !self.has-focus {
+                    if root.commit-on-finish { self.accepted(); }
+                    else { self.text = root.display-value(); }
+                }
+            }
+
+            key-pressed(e) => {
+                if e.text == Key.UpArrow {
+                    root.update-value(root.value + root.step-size);
+                    return EventResult.accept;
+                }
+                if e.text == Key.DownArrow {
+                    root.update-value(root.value - root.step-size);
+                    return EventResult.accept;
+                }
+                return EventResult.reject;
+            }
+        }
+
+        // 数值与箭头之间的竖分割线
+        Rectangle {
+            x: field.width - 22px;
+            y: 2px;
+            width: 1px;
+            height: root.height - 4px;
+            background: Theme.border;
+        }
+
+        // 右侧垂直排列的上下箭头
+        for i in 2: Rectangle {
+            x: field.width - 21px;
+            y: 1px + i * (root.height - 2px) / 2;
+            width: 20px;
+            height: (root.height - 2px) / 2;
+
+            property <bool> available: root.can-edit && (i == 0 ? root.value < root.maximum : root.value > root.minimum);
+
+            background: !self.available ? transparent :
+                touch.pressed ? Theme.button-pressed :
+                touch.has-hover ? Theme.button-hover :
+                transparent;
+
+            Path {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                width: 10px;
+                height: 6px;
+                viewbox-width: 10;
+                viewbox-height: 6;
+                commands: i == 0 ? "M1 5 L5 1 L9 5" : "M1 1 L5 5 L9 1";
+                stroke: parent.available ? Theme.foreground : Theme.icon-disabled;
+                stroke-width: 1.4px;
+                stroke-line-cap: round;
+                stroke-line-join: round;
+            }
+
+            touch := ClickArea {
+                enabled: parent.available;
+                mouse-cursor: enabled ? pointer : default;
+                clicked => {
+                    root.update-value(root.value + (i == 0 ? root.step-size : -root.step-size));
+                }
+            }
+        }
+
+        // 上下箭头之间的横分割线
+        Rectangle {
+            x: field.width - 21px;
+            y: root.height / 2;
+            width: 20px;
+            height: 1px;
+            background: Theme.border;
+        }
+    }
+}
+
+// 自定义CheckBox控件
+export component ToolCheckBox inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+    in-out property <bool> checked: false;
+    in property <length> label-spacing: 6px;
+
+    width: 18px + root.label-spacing + label.preferred-width;
+    height: 28px;
+    background: transparent;
+
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+
+    HorizontalLayout {
+        spacing: root.label-spacing;
+        alignment: start;
+        cross-axis-alignment: center;
+
+        Rectangle {
+            width: 18px;
+            height: 18px;
+
+            border-width: 1px;
+            border-radius: 3px;
+            border-color: Theme.border;
+
+            background: touch.has-hover ? Theme.button-hover : Theme.toolbar-background;
+
+            Path {
+                visible: root.checked;
+
+                width: 12px;
+                height: 12px;
+
+                viewbox-width: 12;
+                viewbox-height: 12;
+
+                commands: "M1 6 L4.5 9.5 L11 2.5";
+                stroke: root.enabled ? Theme.foreground : Theme.icon-disabled;
+
+                stroke-width: 1.5px;
+                stroke-line-cap: round;
+                stroke-line-join: round;
+            }
+        }
+
+        label := Text {
+            text: root.text;
+            color: root.enabled ? Theme.foreground : Theme.icon-disabled;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := ClickArea {
+        enabled: root.enabled;
+        clicked => {
+            root.checked = !root.checked;
+        }
+    }
+}
+
+// 内嵌弹层和独立窗口共用的选项列表
+component ToolMenuList inherits Rectangle {
+    in property <[string]> model;
+    in property <int> current-index;
+    in property <length> item-height: 28px;
+    in property <length> font-size: 12px;
+    callback selected(int);
+
+    preferred-height: root.model.length * root.item-height + 8px;
+    background: Theme.toolbar-background;
+    border-width: 1px;
+    border-color: Theme.border;
+    border-radius: 4px;
+
+    scroll := ScrollView {
+        x: 4px;
+        y: 4px;
+        width: parent.width - 8px;
+        height: parent.height - 8px;
+
+        horizontal-scrollbar-policy: always-off;
+        vertical-scrollbar-policy: as-needed;
+
+        content-width: self.visible-width;
+        content-height: root.model.length * root.item-height;
+
+        for item[index] in root.model: Rectangle {
+            x: 0px;
+            y: index * root.item-height;
+
+            width: scroll.visible-width;
+            height: root.item-height;
+
+            border-radius: 3px;
+
+            background: item-touch.pressed
+                ? Theme.button-pressed :
+                item-touch.has-hover
+                ? Theme.button-hover :
+                root.current-index == index
+                ? Theme.button-checked :
+                transparent;
+
+            ToolText {
+                x: 6px;
+                width: parent.width - 12px;
+                height: 100%;
+
+                text: item;
+                font-size: root.font-size;
+
+                vertical-alignment: center;
+                overflow: elide;
+                wrap: no-wrap;
+            }
+
+            item-touch := ClickArea {
+                clicked => { root.selected(index); }
+            }
+        }
+    }
+}
+
+// 自定义ComboBox控件
+export component ToolComboBox inherits Rectangle {
+    in property <[string]> model;
+    in property <string> tip;
+    in property <bool> enabled: true;
+    in-out property <int> current-index: 0;
+
+    out property <string> current-value: root.current-index >= 0 && root.current-index < root.model.length ? root.model[root.current-index] : "";
+    in property <length> font-size: 12px;
+
+    callback selected(string);
+    // 独立工具栏没有容纳弹层的空间，由宿主在屏幕上展开菜单
+    callback menu-request();
+
+    // 工具栏位置及屏幕可用空间
+    in property <length> screen-height;
+    in property <length> bars-top;
+    in property <length> bars-bottom;
+    in property <bool> prefer-above: false;
+
+    property <length> item-height: 28px;
+    property <length> popup-gap: 4px;
+
+    property <length> above-space: max(0px, root.bars-top - root.popup-gap);
+    property <length> below-space: max(0px, root.screen-height - root.bars-bottom - root.popup-gap);
+
+    property <bool> open-above:
+        root.prefer-above
+        ? (root.above-space >= 36px
+        || root.above-space >= root.below-space)
+        : (root.below-space < 36px
+        && root.above-space > root.below-space);
+
+    property <length> popup-height: min(
+        root.model.length * root.item-height + 8px,
+        232px,
+        root.open-above ? root.above-space : root.below-space);
+
+    preferred-width: 100px;
+    height: 30px;
+
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+
+    border-width: 1px;
+    border-radius: 4px;
+    border-color: Theme.border;
+
+    background: !root.enabled ? Theme.toolbar-background :
+        touch.pressed ? Theme.button-pressed :
+        touch.has-hover ? Theme.button-hover :
+        Theme.toolbar-background;
+
+    // 当前选项
+    Text {
+        x: 8px;
+        width: max(0px, root.width - 30px);
+        height: 100%;
+
+        text: root.current-value;
+        font-size: root.font-size;
+        color: root.enabled ? Theme.foreground : Theme.icon-disabled;
+
+        vertical-alignment: center;
+        overflow: elide;
+        wrap: no-wrap;
+    }
+
+    // 下拉箭头
+    Path {
+        x: root.width - 18px;
+        y: (root.height - self.height) / 2;
+
+        width: 10px;
+        height: 6px;
+
+        viewbox-width: 10;
+        viewbox-height: 6;
+
+        commands: popup.is-open ? "M1 5 L5 1 L9 5" : "M1 1 L5 5 L9 1";
+
+        stroke: root.enabled ? Theme.foreground : Theme.icon-disabled;
+        stroke-width: 1.4px;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+    }
+
+    touch := ClickArea {
+        enabled: root.enabled;
+
+        clicked => {
+            if root.screen-height == 0px { root.menu-request(); }
+            else if popup.is-open { popup.close(); }
+            else if root.popup-height >= 36px { popup.show(); }
+        }
+    }
+
+    if root.tip != "" && root.enabled && !touch.pressed: Tooltip {
+        text: @markdown("\{root.tip}");
+    }
+
+    // 下拉列表
+    popup := PopupWindow {
+        x: 0px;
+        y: root.open-above ? root.bars-top - root.absolute-position.y - self.height - root.popup-gap : root.bars-bottom - root.absolute-position.y + root.popup-gap;
+
+        width: root.width;
+        height: root.popup-height;
+
+        close-policy: close-on-click-outside;
+
+        ToolMenuList {
+            model: root.model;
+            current-index: root.current-index;
+            item-height: root.item-height;
+            font-size: root.font-size;
+            selected(index) => {
+                root.current-index = index;
+                popup.close();
+                root.selected(root.model[index]);
+            }
+        }
+    }
+}
+
+// 下拉菜单独立成窗，不扩大工具栏的鼠标拦截范围
+export component ToolMenu inherits Window {
+    title: "UTools 选项";
+    no-frame: true;
+    always-on-top: true;
+    resize-border-width: 0px;
+    width: root.menu-width;
+    height: root.content-height * 1px;
+    background: transparent;
+
+    in property <length> font-size: 12px;
+    in property <length> menu-width: 90px;
+    in property <[string]> model;
+    in property <int> current-index;
+    out property <float> content-height: list.preferred-height / 1px;
+    callback selected(int);
+
+    list := ToolMenuList {
+        model: root.model;
+        current-index: root.current-index;
+        font-size: root.font-size;
+        selected(index) => { root.selected(index); }
+    }
+}
+
+// 颜色选择栏
+export component ColorStrip inherits Rectangle {
+    in-out property <color> value;
+
+    width: 144px;
+    height: 24px;
+
+    HorizontalLayout {
+        spacing: 3px;
+        cross-axis-alignment: center;
+
+        for c in Theme.pen-colors: Rectangle {
+            width: 18px;
+            height: 18px;
+            background: c;
+            border-width: root.value == c ? 2px : 1px;
+            border-color: root.value == c ? Theme.selection-border : Theme.swatch-border;
+
+            ClickArea {
+                clicked => {
+                    root.value = c;
+                }
+            }
+        }
+    }
+}
+
+// 工具栏分割线组件
+export component ToolSeparator inherits Rectangle {
+    in-out property <length> _width: 11px;
+
+    width: _width;
+    height: 32px;
+    background: transparent;
+
+    Rectangle {
+        width: 1.5px;
+        height: 24px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        background: Theme.border;
+    }
+}
+
+// 工具栏按钮组件
+export component ToolButton inherits Rectangle {
+    in property <string> tip;
+    in property <color> icon-color: Theme.foreground;
+    in property <bool> icon-filled: false;
+    in property <length> stroke-width: 1.6px;
+    in property <string> commands;
+
+    in property <bool> enabled: true;
+    in property <bool> checked: false;
+    in property <bool> exporting: false;
+
+    callback clicked();
+
+    width: 32px;
+    height: 32px;
+    border-width: 0px;
+    border-radius: 3px;
+    background: !root.enabled ? transparent :
+        touch.pressed ? Theme.button-pressed :
+        root.checked ? Theme.button-checked :
+        touch.has-hover ? Theme.button-hover :
+        Theme.toolbar-background;
+
+    Rectangle {
+        width: 20px;
+        height: 20px;
+        background: transparent;
+
+        Path {
+            viewbox-width: 24;
+            viewbox-height: 24;
+            stroke: root.enabled ? root.icon-color : Theme.icon-disabled;
+            stroke-width: root.icon-filled ? 0px : root.stroke-width;
+            fill: root.icon-filled ? (root.enabled ? root.icon-color : Theme.icon-disabled) : transparent;
+            commands: root.commands;
+        }
+    }
+
+    touch := ClickArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
+        clicked => { if root.enabled { root.clicked(); } }
+    }
+
+    // 合成截图时同时移除悬停提示
+    if !root.exporting && !touch.pressed: Tooltip {
+        text: @markdown("\{root.tip}");
+    }
+}

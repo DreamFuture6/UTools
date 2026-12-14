@@ -1,0 +1,375 @@
+import {
+    ToolBar,
+    ToolPanel,
+    ToolButton,
+    ToolSeparator,
+    ToolText,
+    ToolSpinBox,
+    ToolCheckBox,
+    ToolComboBox,
+} from "controls.slint";
+import { Theme } from "theme.slint";
+
+// ---------- 录屏选框 ----------
+
+export component RecordOverlay inherits Window {
+    title: "UTools 录屏";
+    no-frame: true;
+    always-on-top: true;
+    resize-border-width: 0px;
+    background: transparent;
+
+    in property <float> region-x;
+    in property <float> region-y;
+    in property <float> region-width;
+    in property <float> region-height;
+    in property <int> phase;
+
+    // 只在录制区域外绘制边框，预览时由原生播放器填充选区。
+    Rectangle {
+        x: root.region-x * 1px - 3px;
+        y: root.region-y * 1px - 3px;
+        width: root.region-width * 1px + 6px;
+        height: root.region-height * 1px + 6px;
+        border-width: 3px;
+        border-color: root.phase == 1 ? Theme.danger : root.phase == 2 ? Theme.warning : Theme.region-border;
+    }
+}
+
+// ---------- 播放进度和裁剪范围 ----------
+
+component Timeline inherits Rectangle {
+    in property <float> duration;
+    in property <bool> enabled;
+    in-out property <float> position;
+    in-out property <float> start;
+    in-out property <float> end;
+    out property <bool> dragging: touch.pressed;
+    callback seek(float);
+    callback pause();
+
+    // 两个手柄分别位于范围外侧，裁剪区间很短时仍可分别拖动。
+    property <length> grip: 11px;
+    property <length> span: max(1px, root.width - 2 * root.grip);
+    property <length> left: root.grip + root.span * root.start / root.duration;
+    property <length> right: root.grip + root.span * root.end / root.duration;
+    property <length> cursor: root.grip + root.span * clamp(root.position / root.duration, 0, 1);
+    property <int> handle: 0;
+    property <length> offset;
+
+    function drag() {
+        let value = (touch.mouse-x - root.offset - root.grip) / root.span * root.duration;
+        let minimum = min(0.05, root.duration);
+        if root.handle == 1 {
+            root.start = clamp(value, 0, root.end - minimum);
+        } else if root.handle == 2 {
+            root.end = clamp(value, root.start + minimum, root.duration);
+        }
+
+        // 调整裁剪范围时保留当前帧，只有越界才贴到新的端点。
+        let target = clamp(root.handle == 0 ? value : root.position, root.start, root.end);
+        if root.handle == 0 || target != root.position {
+            root.position = target;
+            root.seek(target);
+        }
+    }
+
+    Rectangle {
+        height: 8px;
+        border-radius: 3px;
+        background: Theme.timeline-outside;
+    }
+
+    Rectangle {
+        // 导轨伸入两侧手柄，避免非整数缩放下分别取整留下像素缝。
+        x: root.left - 1px;
+        width: root.right - root.left + 2px;
+        height: 8px;
+        background: Theme.timeline-range;
+
+        Rectangle {
+            x: 0px;
+            width: clamp(root.cursor - parent.x, 0px, parent.width);
+            background: Theme.accent;
+        }
+    }
+
+    for i in 2: Rectangle {
+        x: i == 0 ? root.left - root.grip : root.right;
+        width: root.grip;
+        height: 16px;
+        background: Theme.accent;
+        border-radius: 3px;
+
+        Rectangle {
+            width: 2px;
+            height: 8px;
+            border-radius: 1px;
+            background: Theme.accent-foreground;
+        }
+    }
+
+    Rectangle {
+        x: root.cursor - 1.5px;
+        width: 3px;
+        height: 18px;
+        border-radius: 1px;
+        background: Theme.foreground;
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        property <bool> on-start: self.mouse-x >= root.left - root.grip && self.mouse-x <= root.left;
+        property <bool> on-end: self.mouse-x >= root.right && self.mouse-x <= root.right + root.grip;
+        mouse-cursor: self.on-start || self.on-end ? ew-resize : pointer;
+
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                root.handle = self.on-start ? 1 : self.on-end ? 2 : 0;
+                if root.handle != 0 { root.pause(); }
+                root.offset = root.handle == 1 ? self.mouse-x - root.left :
+                    root.handle == 2 ? self.mouse-x - root.right : 0px;
+                root.drag();
+            }
+        }
+        moved => { if self.pressed { root.drag(); } }
+    }
+}
+
+// ---------- 录屏工具栏 ----------
+
+// 录制和预览共用的重录、取消按钮。
+component RecordActions inherits HorizontalLayout {
+    in property <bool> enabled;
+    callback action(int);
+    spacing: 4px;
+
+    ToolButton {
+        tip: "重新录制";
+        stroke-width: 1.8px;
+        commands: "M3 3 V10 H10 M3.5 10 A9 9 0 1 1 5.6 18.4";
+        icon-color: Theme.retry;
+        enabled: root.enabled;
+        clicked => { root.action(3); }
+    }
+
+    ToolButton {
+        tip: "取消";
+        stroke-width: 1.8px;
+        commands: "M5 5 L19 19 M19 5 L5 19";
+        icon-color: Theme.danger;
+        enabled: root.enabled;
+        clicked => { root.action(2); }
+    }
+}
+
+export component RecordToolbar inherits Window {
+    title: "UTools 录屏工具栏";
+    no-frame: true;
+    always-on-top: true;
+    resize-border-width: 0px;
+    background: transparent;
+
+    // 0：准备，1：录制，2：暂停，3：结束处理中，4：预览
+    in property <int> phase: 0;
+    property <bool> preview: root.phase == 4;
+    out property <float> content-width: (root.preview ? panel.width : toolbar.width) / 1px;
+    out property <float> content-height: (root.preview ? panel.height : toolbar.height) / 1px;
+    width: root.content-width * 1px;
+    height: root.content-height * 1px;
+
+    in property <string> elapsed: "00:00";
+    in-out property <int> fps-index: 2;
+    out property <int> fps: [5, 16, 24, 30, 60][root.fps-index];
+    in-out property <bool> system-audio;
+    in-out property <bool> microphone;
+
+    // 0：开始、暂停、继续，1：停止，2：取消，3：重新录制
+    callback action(int);
+    callback menu-request(float, length, [string], int);
+
+    in property <bool> busy;
+    in property <bool> ready;
+    in property <bool> playing;
+    in property <float> duration-seconds: 1;
+    in-out property <float> position-seconds;
+    in-out property <float> trim-start;
+    in-out property <float> trim-end: 1;
+    in-out property <int> speed: 10;
+    out property <float> rate: root.speed / 10;
+    in-out property <int> quality;
+    out property <bool> dragging: timeline.dragging;
+
+    callback play-toggle();
+    callback seek(float);
+    callback speed-changed(float);
+    callback save-request();
+
+    changed speed => { root.speed-changed(root.rate); }
+
+    // 三个标记始终使用原片时间，只有时间读数按倍速换算。
+    pure function time-text(seconds: float) -> string {
+        let ticks = round(seconds / root.rate * 10);
+        let minutes = floor(ticks / 600);
+        let secs = mod(floor(ticks / 10), 60);
+        return (minutes < 10 ? "0" : "") + minutes + ":" + (secs < 10 ? "0" : "") + secs + "." + mod(ticks, 10);
+    }
+
+    toolbar := ToolBar {
+        horizontal-padding: 10px;
+        visible: !root.preview;
+
+        ToolComboBox {
+            width: 68px;
+            model: ["5 FPS", "16 FPS", "24 FPS", "30 FPS", "60 FPS"];
+            current-index <=> root.fps-index;
+            enabled: root.phase == 0;
+            menu-request => { root.menu-request(self.absolute-position.x / 1px, self.width, self.model, self.current-index); }
+        }
+
+        HorizontalLayout {
+            padding-left: 12px;
+            padding-right: 10px;
+            spacing: 12px;
+            cross-axis-alignment: center;
+
+            ToolCheckBox {
+                text: "电脑音频";
+                checked <=> root.system-audio;
+                enabled: root.phase == 0;
+            }
+
+            ToolCheckBox {
+                text: "麦克风";
+                checked <=> root.microphone;
+                enabled: root.phase == 0;
+            }
+        }
+
+        ToolSeparator { }
+
+        ToolText {
+            width: 62px;
+            font-size: 14px;
+            text: root.phase == 3 ? "处理中" : root.elapsed;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+
+        ToolButton {
+            tip: root.phase == 0 ? "开始录制" :
+                root.phase == 1 ? "暂停录制" : "继续录制";
+            icon-color: root.phase == 1 ? Theme.warning :
+                root.phase == 2 ? Theme.start : Theme.danger;
+            commands: root.phase == 0
+                ? "M22 12 A10 10 0 1 0 2 12 A10 10 0 1 0 22 12 M15 12 A3 3 0 1 1 9 12 A3 3 0 1 1 15 12 M13.5 12 A1.5 1.5 0 1 0 10.5 12 A1.5 1.5 0 1 0 13.5 12"
+                : root.phase == 1
+                ? "M8 4 V20 M16 4 V20"
+                : "M7 4 L21 12 L7 20 Z";
+            enabled: root.phase != 3;
+            clicked => { root.action(0); }
+        }
+
+        ToolButton {
+            tip: "结束录制";
+            icon-color: Theme.danger;
+            commands: "M7 4 H17 Q20 4 20 7 V17 Q20 20 17 20 H7 Q4 20 4 17 V7 Q4 4 7 4 Z";
+            enabled: root.phase == 1 || root.phase == 2;
+            clicked => { root.action(1); }
+        }
+
+        ToolSeparator { }
+
+        RecordActions {
+            enabled: root.phase == 0 || root.phase == 2;
+            action(id) => { root.action(id); }
+        }
+    }
+
+    // 预览时复用同一个工具栏窗口，第一行是时间轴，第二行是操作区。
+    panel := ToolPanel {
+        visible: root.preview;
+        width: actions.preferred-width;
+        height: 66px;
+
+        HorizontalLayout {
+            x: 10px;
+            y: 3px;
+            width: parent.width - 20px;
+            height: 22px;
+            spacing: 10px;
+            cross-axis-alignment: center;
+
+            timeline := Timeline {
+                horizontal-stretch: 1;
+                height: 22px;
+                duration: max(0.001, root.duration-seconds);
+                position <=> root.position-seconds;
+                start <=> root.trim-start;
+                end <=> root.trim-end;
+                enabled: !root.busy;
+                seek(seconds) => { root.seek(seconds); }
+                pause => { if root.playing { root.play-toggle(); } }
+            }
+
+            ToolText {
+                width: 104px;
+                text: root.busy ? "正在导出…" :
+                    root.time-text(root.position-seconds) + " / " + root.time-text(root.duration-seconds);
+                font-size: 12px;
+                horizontal-alignment: right;
+                vertical-alignment: center;
+            }
+        }
+
+        actions := HorizontalLayout {
+            y: 26px;
+            height: 40px;
+            padding: 4px;
+            spacing: 4px;
+            cross-axis-alignment: center;
+
+            ToolButton {
+                tip: root.playing ? "暂停" : "播放";
+                commands: root.playing ? "M8 4 V20 M16 4 V20" : "M7 4 L21 12 L7 20 Z";
+                icon-color: root.playing ? Theme.warning : Theme.start;
+                enabled: root.ready && !root.busy;
+                clicked => { root.play-toggle(); }
+            }
+
+            ToolSpinBox {
+                labelText: "倍速";
+                minimum: 2;
+                maximum: 40;
+                tenths: true;
+                input-width: 62px;
+                value <=> root.speed;
+                enabled: root.ready && !root.busy;
+            }
+
+            ToolSeparator { }
+
+            ToolComboBox {
+                width: 90px;
+                model: ["原画质", "高清", "均衡", "标清", "流畅", "极小"];
+                current-index <=> root.quality;
+                enabled: !root.busy;
+                menu-request => { root.menu-request(self.absolute-position.x / 1px, self.width, self.model, self.current-index); }
+            }
+
+            ToolButton {
+                tip: "导出视频";
+                commands: "M3 3 H17 L21 7 V21 H3 Z M7 3 V10 H16 V3 M7 21 V14 H17 V21";
+                enabled: !root.busy;
+                clicked => { root.save-request(); }
+            }
+
+            ToolSeparator { }
+
+            RecordActions {
+                enabled: !root.busy;
+                action(id) => { root.action(id); }
+            }
+        }
+    }
+}

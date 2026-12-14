@@ -1,0 +1,9 @@
+{
+    "[rust]": {
+        "editor.defaultFormatter": "rust-lang.rust-analyzer"
+    },
+    "code-runner.executorMap": {
+        "rust": "cargo run # $fileName",
+        "slint": "cargo run # $fileName",
+    }
+}

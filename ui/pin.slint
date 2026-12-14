@@ -1,0 +1,77 @@
+import { Theme } from "theme.slint";
+
+export component PinnedImage inherits Window {
+    title: "UTools 贴图";
+    no-frame: true;
+    always-on-top: true;
+    resize-border-width: 0px;
+    background: transparent;
+
+    min-width: 1px;
+    min-height: 1px;
+
+    in property <image> picture;
+    in property <string> hint;
+    in property <bool> focused: false;
+
+    // 主图
+    Image {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        source: root.picture;
+        image-fit: fill;
+    }
+
+    // 外边框 / 发光效果
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        background: transparent;
+        border-width: 1px;
+        border-color: root.focused ? Theme.pin-border-focused : Theme.pin-border;
+        clip: false;
+
+        // 近似 PixPin 的边缘发光
+        drop-shadow-color: root.focused ? Theme.pin-glow-focused : Theme.pin-glow;
+        drop-shadow-blur: root.focused ? 12px : 8px;
+        drop-shadow-offset-x: 0px;
+        drop-shadow-offset-y: 0px;
+    }
+
+    // 左上角提示框
+    if root.hint != "": Rectangle {
+        x: 3px;
+        y: 3px;
+
+        width: min(root.width - 12px, hint-text.preferred-width + 12px);
+        height: min(root.height - 12px, max(24px, hint-text.preferred-height + 8px));
+
+        background: Theme.pin-hint-background;
+        border-width: 1px;
+        border-color: Theme.pin-hint-border;
+        clip: true;
+
+        // 轻一点的提示框阴影
+        drop-shadow-color: Theme.shadow;
+        drop-shadow-blur: 6px;
+        drop-shadow-offset-x: 0px;
+        drop-shadow-offset-y: 1px;
+
+        hint-text := Text {
+            x: 6px;
+            y: 0px;
+            width: parent.width - 12px;
+            height: parent.height;
+
+            text: root.hint;
+            color: Theme.pin-hint-foreground;
+            font-size: 12px;
+            vertical-alignment: center;
+            wrap: no-wrap;
+        }
+    }
+}

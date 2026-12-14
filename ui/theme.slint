@@ -1,0 +1,76 @@
+import { Palette } from "std-widgets.slint";
+
+export global Theme {
+    // 所有窗口共用外观配置，默认跟随系统。
+    in property <[int]> appearance: [0, 0];
+    out property <int> mode: appearance[0];
+    out property <int> tone: appearance[1];
+    in-out property <ColorScheme> scheme <=> Palette.color-scheme;
+    changed mode => {
+        scheme = mode == 1 ? ColorScheme.light : mode == 2 ? ColorScheme.dark : ColorScheme.unknown;
+    }
+
+    // 配置页
+    out property <brush> background: Palette.background;
+    out property <brush> system-foreground: Palette.accent-foreground;
+    out property <brush> surface: Palette.control-background;
+    out property <brush> muted: foreground.with-alpha(0.62);
+    out property <brush> divider: foreground.with-alpha(0.10);
+    out property <color> light: #f6f7fa;
+    out property <color> dark: #24252a;
+    out property <color> preview-dark-sidebar: #505665;
+    out property <color> preview-light-sidebar: #dce1eb;
+    out property <color> preview-line: #88889388;
+    out property <[color]> accents: [
+        Palette.accent-background,
+        #276be7,
+        #7855d9,
+        #be4481,
+        #ca581e,
+        #168368,
+        #10839e
+    ];
+
+    // 公共颜色
+    out property <brush> foreground: Palette.foreground;
+    out property <brush> border: Palette.border;
+    out property <brush> accent: accents[tone];
+    out property <brush> accent-foreground: tone == 0 ? Palette.accent-foreground : white;
+
+    // 工具栏
+    out property <brush> toolbar-background: Palette.alternate-background;
+    out property <brush> button-hover: foreground.with-alpha(0.08);
+    out property <brush> button-pressed: foreground.with-alpha(0.16);
+    out property <brush> button-checked: accent.with-alpha(0.25);
+    out property <brush> icon-disabled: foreground.with-alpha(0.35);
+    out property <color> shadow: #00000040;
+
+    // 选区及操作状态
+    out property <color> selection-mask: #00000080;
+    out property <color> selection-border: tone == 0 ? #00aaff : accent;
+    out property <color> region-border: tone == 0 ? #3390ff : accent;
+    out property <color> scroll-running: #82e857;
+    out property <color> danger: #e54848;
+    out property <color> warning: #ff9800;
+    out property <color> start: #27ae60;
+    out property <color> retry: #eab308;
+
+    // 录屏时间轴
+    out property <brush> timeline-range: accent.with-alpha(0.60);
+    out property <brush> timeline-outside: foreground.with-alpha(0.10);
+
+    // 标注工具栏
+    out property <[color]> pen-colors: [#ff3b30, #ff9500, #ffcc00, #34c759, #007aff, #ffffff, #222222];
+    out property <color> swatch-border: #b5b5b5;
+
+    // 贴图窗口
+    out property <brush> pin-border: Palette.border;
+    out property <brush> pin-border-focused: accent;
+    out property <color> pin-glow: #ffffff24;
+    out property <color> pin-glow-focused: accent.with-alpha(0.55);
+
+    // 百分比提示框
+    out property <brush> pin-hint-background: Palette.background;
+    out property <brush> pin-hint-border: Palette.border;
+    out property <brush> pin-hint-foreground: Palette.foreground;
+}
