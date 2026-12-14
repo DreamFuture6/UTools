@@ -155,6 +155,9 @@ export component Settings inherits Window {
     in property <bool> magnifier;
     in property <int> scroll-level;
     in property <bool> ocr-unload;
+    in property <int> model-progress: -1;
+    callback refresh-model();
+    callback manage-model();
     in property <int> ocr-threads;
     in property <int> pin-history;
     in property <[string]> shortcuts;
@@ -444,6 +447,32 @@ export component Settings inherits Window {
                         value: root.ocr-threads;
                         committed(n) => { root.set-option(6, n); }
                     }
+
+                    SettingRow {
+                        init => { root.refresh-model(); }
+                        title: "OCR 识别模型";
+                        hint: root.model-progress < 0 ? "未安装 · 30.65 MB" : root.model-progress == 100 ? "已安装 · 30.65 MB" : "正在下载 · " + root.model-progress + "%";
+
+                        if root.model-progress < 0 || root.model-progress == 100: ActionButton {
+                            text: root.model-progress == 100 ? "删除模型" : "下载模型";
+                            primary: root.model-progress < 0;
+                            danger: root.model-progress == 100;
+                            clicked => { root.manage-model(); }
+                        }
+                        if root.model-progress >= 0 && root.model-progress < 100: Rectangle {
+                            width: 110px;
+                            height: 6px;
+                            border-radius: 3px;
+                            background: Theme.divider;
+
+                            Rectangle {
+                                x: 0px;
+                                width: parent.width * root.model-progress / 100;
+                                border-radius: 3px;
+                                background: Theme.accent;
+                            }
+                        }
+                    }
                 }
                 if root.page == 5: VerticalLayout {
                     alignment: start;
@@ -486,6 +515,24 @@ export component Settings inherits Window {
                     Hint {
                         text: "版本 " + root.version + "    ·    编译于 " + root.build-date;
                         horizontal-alignment: center;
+                    }
+
+                    HorizontalLayout {
+                        alignment: center;
+                        spacing: 6px;
+
+                        Hint {
+                            text: "作者";
+                        }
+
+                        Label {
+                            text: "DreamFuture6";
+                            color: author.has-hover ? Theme.accent.with-alpha(0.75) : Theme.accent;
+
+                            author := ClickArea {
+                                clicked => { Platform.open-url("https://github.com/DreamFuture6"); }
+                            }
+                        }
                     }
 
                     Rectangle {

@@ -5,6 +5,8 @@ use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::{cell::RefCell, rc::Rc, sync::Mutex};
 use xcap::image::RgbaImage;
 
+pub mod models;
+
 struct ModelCache {
     unload: bool,
     threads: usize,
@@ -30,13 +32,7 @@ pub fn set_auto_unload(unload: bool) {
     }
 }
 
-fn load(threads: usize) -> Result<Engine> {
-    let mut dir = std::env::current_exe()?.with_file_name("assets/ocr");
-    let project = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    if !dir.is_dir() && dir.starts_with(project) {
-        // cargo run 使用项目内的模型，发布时使用可执行文件旁的 assets/ocr。
-        dir = project.join("assets/ocr");
-    }
+fn load(dir: &std::path::Path, threads: usize) -> Result<Engine> {
     let dict = std::fs::read_to_string(dir.join("dict.txt"))
         .map_err(|e| format!("无法读取 {} 中的 dict.txt：{e}", dir.display()))?;
     Ok(Engine::open(
@@ -55,7 +51,7 @@ fn load(threads: usize) -> Result<Engine> {
     )?)
 }
 
-fn recognize(image: RgbaImage) -> Result<Vec<OcrLine>> {
+fn recognize(image: RgbaImage, dir: &std::path::Path) -> Result<Vec<OcrLine>> {
     use xcap::image::DynamicImage;
 
     // 加载和推理期间不持锁，避免阻塞配置界面。
@@ -63,7 +59,7 @@ fn recognize(image: RgbaImage) -> Result<Vec<OcrLine>> {
         let mut model = MODEL.lock().unwrap();
         (model.engine.take(), model.threads)
     };
-    let engine = cached.map_or_else(|| load(threads), Ok)?;
+    let engine = cached.map_or_else(|| load(dir, threads), Ok)?;
     let (w, h) = (image.width() as i32, image.height() as i32);
     let result = engine.run(&Image {
         w,
@@ -74,7 +70,7 @@ fn recognize(image: RgbaImage) -> Result<Vec<OcrLine>> {
         data: DynamicImage::ImageRgba8(image).into_rgb8().into_raw(),
     })?;
     let mut model = MODEL.lock().unwrap();
-    if !model.unload {
+    if !model.unload && models::installed(dir) {
         model.engine = Some(engine);
     }
     drop(model);
@@ -151,6 +147,7 @@ pub fn open(
     // 只在显示期间保留窗口，关闭回调不持有窗口自身。
     let owner = Rc::downgrade(window);
     ui.window().on_close_requested(move || {
+        models::cancel_wait();
         if let Some(window) = owner.upgrade() {
             window.take();
         }
@@ -160,6 +157,9 @@ pub fn open(
     // 等待原生窗口创建，截图回调返回时原选区已经隐藏。
     let window = window.clone();
     slint::spawn_local(async move {
+        if !models::confirm() {
+            return;
+        }
         let ready = ui.window().winit_window().await.and_then(|window| {
             ui.window().set_position(origin);
             ui.window().set_size(size);
@@ -174,25 +174,31 @@ pub fn open(
             return;
         }
 
-        // 后台线程不持有窗口，关闭后不再回填识别结果。
-        let weak = ui.as_weak();
-        if let Err(e) = std::thread::Builder::new().spawn(move || {
-            let result = recognize(image).map_err(|e| e.to_string());
-            let _ = weak.upgrade_in_event_loop(move |ui| match result {
-                Ok(lines) if lines.is_empty() => ui.set_status("未识别到文字".into()),
-                Ok(lines) => ui.set_lines(ModelRc::new(VecModel::from(lines))),
-                Err(e) => {
-                    ui.set_status("识别失败".into());
-                    notify("文字识别失败", &e);
-                }
-            });
-        }) {
-            ui.set_status("识别失败".into());
-            notify("启动文字识别失败", &e.to_string());
-        }
+        models::submit(&ui, image);
         window.replace(Some(ui));
     })?;
     Ok(())
+}
+
+fn run(ui: &OcrWindow, image: RgbaImage) {
+    ui.set_status("正在识别…".into());
+    let weak = ui.as_weak();
+    if let Err(e) = std::thread::Builder::new().spawn(move || {
+        let result = models::directory()
+            .and_then(|dir| recognize(image, &dir))
+            .map_err(|e| e.to_string());
+        let _ = weak.upgrade_in_event_loop(move |ui| match result {
+            Ok(lines) if lines.is_empty() => ui.set_status("未识别到文字".into()),
+            Ok(lines) => ui.set_lines(ModelRc::new(VecModel::from(lines))),
+            Err(e) => {
+                ui.set_status("识别失败".into());
+                notify("文字识别失败", &e);
+            }
+        });
+    }) {
+        ui.set_status("识别失败".into());
+        notify("启动文字识别失败", &e.to_string());
+    }
 }
 
 #[cfg(test)]
@@ -201,6 +207,7 @@ mod tests {
 
     #[test]
     fn auto_unload_releases_the_cached_engine() -> Result<()> {
+        let recognize = |image| super::recognize(image, std::path::Path::new("assets/ocr"));
         let image = xcap::image::open("assets/settings.png")?.into_rgba8();
         set_threads(2);
         set_auto_unload(false);

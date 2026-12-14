@@ -205,6 +205,13 @@ impl Manager {
             })
         });
         let m = self.clone();
+        g.on_reset_actions(move || {
+            m.update_mouse(|c, _| {
+                c.global = Config::default().global;
+                Ok(())
+            })
+        });
+        let m = self.clone();
         g.on_toggle_action(move |i| {
             m.update_mouse(|c, idx| {
                 let a = &mut list_mut(c, idx)[i as usize];

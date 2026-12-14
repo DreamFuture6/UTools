@@ -14,23 +14,25 @@ export component Hint inherits Label {
 export component ActionButton inherits Rectangle {
     in property <string> text;
     in property <bool> primary;
+    in property <bool> danger;
     callback clicked();
     width: 110px;
     height: 34px;
     border-radius: 7px;
     border-width: root.primary ? 0px : 1px;
-    border-color: touch.has-hover ? Theme.accent : Theme.border;
-    background: root.primary ? Theme.accent.with-alpha(touch.pressed ? 0.76 : touch.has-hover ? 0.9 : 1)
+    border-color: root.danger ? Theme.danger : touch.has-hover ? Theme.accent : Theme.border;
+    background: root.danger ? (touch.has-hover ? Theme.danger : transparent)
+        : root.primary ? Theme.accent.with-alpha(touch.pressed ? 0.76 : touch.has-hover ? 0.9 : 1)
         : touch.pressed ? Theme.button-pressed : touch.has-hover ? Theme.button-hover : Theme.surface;
 
     Label {
         width: 100%;
         height: 100%;
         horizontal-alignment: center;
-        color: root.primary ? Theme.accent-foreground : Theme.foreground;
+        color: root.danger ? (touch.has-hover ? Theme.light : Theme.danger) : root.primary ? Theme.accent-foreground : Theme.foreground;
         text: root.text;
         font-size: 13px;
-        font-weight: root.primary ? 700 : 400;
+        font-weight: root.primary || root.danger ? 700 : 400;
     }
 
     touch := ClickArea {

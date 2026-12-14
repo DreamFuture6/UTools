@@ -67,7 +67,7 @@ const SHORTCUTS: [&str; 12] = [
     "F2",
     "Shift+F2",
     "F3",
-    "Enter",
+    "Ctrl+C",
     "Ctrl+S",
     "MouseMiddle",
     "Ctrl+Z",
@@ -126,8 +126,9 @@ impl Default for crate::mouse::Config {
             ("DOWN-UP", "转到底部", "SendKeys", "End"),
             ("/ UP", "最大化 / 还原", "Window", "Maximize"),
             ("/ DOWN", "最小化", "Window", "Minimize"),
-            ("\\ UP", "任务视图", "Window", "TaskView"),
-            ("C", "截图", "Screenshot", "Capture"),
+            ("\\ UP", "切换窗口", "Window", "Switch"),
+            ("\\ DOWN", "任务视图", "Window", "TaskView"),
+            ("C", "计算器", "Execute", "calc.exe"),
             ("O", "文字识别", "Screenshot", "OCR"),
             ("S", "保存", "SendKeys", "Ctrl+S"),
         ]
@@ -496,6 +497,7 @@ impl Manager {
         });
 
         self.bind_editor(&ui);
+        crate::ocr::models::bind(&ui);
         self.bind_gestures(&ui);
         ui.show()?;
         Ok(())

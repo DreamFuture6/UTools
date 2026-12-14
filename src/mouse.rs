@@ -58,7 +58,7 @@ impl Config {
         }
     }
 
-    // 以按下时的程序和窗口标题为准。特定分组不回退到通用动作。
+    // 以按下时的程序和窗口标题为准。
     pub fn allows(&self, exe: &str, title: &str) -> bool {
         self.enabled
             && !self.excluded.iter().any(|rule| {
@@ -78,8 +78,10 @@ impl Config {
     }
 
     pub fn find(&self, group: Option<usize>, sign: &str) -> Option<&Action> {
-        self.list(group)
-            .iter()
+        group
+            .into_iter()
+            .flat_map(|i| &self.groups[i].actions)
+            .chain(&self.global)
             .find(|a| a.enabled && a.sign == sign)
     }
 
@@ -102,14 +104,6 @@ impl Config {
                     .any(|old| old.name.eq_ignore_ascii_case(&g.name))
             {
                 return Err("分组名称不能为空或重复".into());
-            }
-            for app in &g.apps {
-                if self.groups[..i]
-                    .iter()
-                    .any(|old| old.apps.iter().any(|a| matches_app(a, app)))
-                {
-                    return Err(format!("{app} 已在其他分组").into());
-                }
             }
         }
         for list in
@@ -151,6 +145,7 @@ pub fn choices(op: &str) -> &'static [(&'static str, &'static str)] {
             ("Close", "关闭"),
             ("Top", "切换置顶"),
             ("TaskView", "任务视图"),
+            ("Switch", "切换窗口"),
         ],
         "Screenshot" => &[("Capture", "截图"), ("OCR", "文字识别")],
         "Internal" => &[
@@ -306,7 +301,20 @@ mod tests {
         assert!(!c.allows("GAME.EXE", ""));
         assert!(!c.allows("code.exe", "项目设置"));
         assert!(c.allows("code.exe", "文件"));
-        assert!(c.find(c.group("CODE.EXE"), "UP").is_none());
+        let mut action = c.global[0].clone();
+        action.name = "分组动作".into();
+        c.groups.push(Group {
+            name: "开发工具".into(),
+            apps: vec!["code".into()],
+            actions: vec![action.clone()],
+        });
+        let group = c.group("CODE.EXE");
+        assert_eq!(group, Some(0));
+        assert!(c.find(group, "UP") == Some(&c.global[0]));
+        c.groups[0].actions.push(action.clone());
+        assert!(c.find(group, "UP") == Some(&action));
+        c.groups[0].actions[0].enabled = false;
+        assert!(c.find(group, "UP") == Some(&c.global[0]));
         assert!(c.find(c.group("other.exe"), "UP").is_some());
         c.global[0].enabled = false;
         assert!(c.find(None, "UP").is_none());
@@ -332,6 +340,8 @@ mod tests {
         assert_eq!(steps[1][1], "120");
         assert_eq!(keys("Ctrl+PgDn"), Some(vec![17, 34]));
         assert_eq!(keys("Win+Tab"), Some(vec![0x5b, 9]));
+        assert_eq!(keys("Alt+Tab"), Some(vec![0x12, 9]));
+        assert!(parse(r#"[["Window","Switch"]]"#).is_ok());
     }
 
     #[test]

@@ -491,9 +491,14 @@ fn execute(tray: AppTray, target: isize, mut commands: std::vec::IntoIter<Vec<St
                     );
                     return;
                 }
-                "Window" if arg == "TaskView" => {
-                    if !send("Win+Tab", false) {
-                        notify("手势执行失败", "无法打开任务视图");
+                "Window" if matches!(arg, "TaskView" | "Switch") => {
+                    let keys = if arg == "Switch" {
+                        "Alt+Tab"
+                    } else {
+                        "Win+Tab"
+                    };
+                    if !send(keys, false) {
+                        notify("手势执行失败", &format!("无法发送 {keys}"));
                         return;
                     }
                 }

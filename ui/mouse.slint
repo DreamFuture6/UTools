@@ -53,6 +53,7 @@ export global MouseSettings {
     callback edit-action(int);
     callback modify-action(int, int);
     callback toggle-action(int);
+    callback reset-actions();
     callback edit-group(int);
     callback remove-group();
     callback windows() -> [TargetApp];
@@ -193,7 +194,7 @@ component AppPicker inherits Rectangle {
     picker := PopupWindow {
         x: root.width - self.width;
         y: root.height + 4px;
-        width: 410px;
+        width: root.by-window ? 410px : 320px;
         height: min(252px, max(1, root.apps.length) * 48px + 12px);
         close-policy: close-on-click-outside;
 
@@ -215,6 +216,8 @@ component AppPicker inherits Rectangle {
                     y: i * 48px;
                     height: 48px;
                     width: list.visible-width;
+                    border-radius: 5px;
+                    background: row.has-hover && !root.by-window ? Theme.button-hover : transparent;
 
                     HorizontalLayout {
                         padding-left: 8px;
@@ -235,7 +238,7 @@ component AppPicker inherits Rectangle {
                             }
                         }
 
-                        Link {
+                        if root.by-window: Link {
                             text: "程序";
                             clicked => { root.picked(app.exe); picker.close(); }
                         }
@@ -244,6 +247,11 @@ component AppPicker inherits Rectangle {
                             text: "此窗口";
                             clicked => { root.picked(app.exe + "|" + app.caption); picker.close(); }
                         }
+                    }
+
+                    row := ClickArea {
+                        visible: !root.by-window;
+                        clicked => { root.picked(app.exe); picker.close(); }
                     }
                 }
             }
@@ -256,12 +264,18 @@ component ActionList inherits VerticalLayout {
 
     HorizontalLayout {
         cross-axis-alignment: center;
+        spacing: 8px;
 
         Hint {
-            text: MouseSettings.tab == 1 ? "适用于未分组的程序" : "组内只执行以下动作";
+            text: MouseSettings.tab == 1 ? "分组未匹配时使用" : "分组特定动作";
         }
 
         Rectangle { }
+
+        if MouseSettings.tab == 1: ActionButton {
+            text: "恢复默认值";
+            clicked => { MouseSettings.reset-actions(); }
+        }
 
         ActionButton {
             text: "添加动作";
@@ -434,7 +448,14 @@ export component MousePanel inherits VerticalLayout {
             if MouseSettings.groups.length > 0: ComboBox {
                 model: MouseSettings.groups;
                 current-index <=> MouseSettings.group;
-                selected(_) => { MouseSettings.refresh(); }
+                selected(_) => { MouseSettings.refresh(); blur.running = true; }
+
+                // 弹层关闭时会把焦点还给下拉框，等关闭后再清除。
+                blur := Timer {
+                    interval: 1ms;
+                    running: false;
+                    triggered => { self.running = false; parent.clear-focus(); }
+                }
             }
             if MouseSettings.groups.length == 0: Hint {
                 text: "为一组程序单独设置手势";
@@ -456,7 +477,7 @@ export component MousePanel inherits VerticalLayout {
         }
 
         if MouseSettings.groups.length > 0: Hint {
-            text: "程序    " + MouseSettings.programs;
+            text: "程序：" + MouseSettings.programs;
             wrap: word-wrap;
         }
     }

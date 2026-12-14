@@ -1,6 +1,6 @@
 [package]
 name = "UTools"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 
 [dependencies]
@@ -45,6 +45,7 @@ windows = { version = "0.62", features = [
     "Data_Xml_Dom",
     "Win32_Foundation",
     "Win32_System_WinRT",
+    "Win32_Networking_WinHttp",
 
     # GPU 屏幕采集
     "Foundation",
