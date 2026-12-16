@@ -3,6 +3,7 @@ import {
     ToolSeparator,
     ToolText,
     ToolButton,
+    ImageActions,
     ToolComboBox,
 } from "controls.slint";
 import { Theme } from "theme.slint";
@@ -79,7 +80,6 @@ export component ScrollOverlay inherits Window {
         y: root.region-y * 1px - 3px;
         width: root.region-width * 1px + 6px;
         height: root.region-height * 1px + 6px;
-        background: transparent;
         border-width: 3px;
         border-color: Theme.region-border;
     }
@@ -90,7 +90,6 @@ export component ScrollOverlay inherits Window {
         y: selection-border.y + selection-border.height - self.height;
         width: root.preview-width * 1px;
         height: root.preview-height * 1px;
-        background: transparent;
 
         Image {
             x: 0px;
@@ -105,9 +104,6 @@ export component ScrollOverlay inherits Window {
         Rectangle {
             x: 0px;
             y: 0px;
-            width: parent.width;
-            height: parent.height;
-            background: transparent;
             border-width: 3px;
             border-color: root.matched ? Theme.region-border : Theme.warning;
         }
@@ -118,7 +114,6 @@ export component ScrollOverlay inherits Window {
             y: root.view-y * parent.height;
             width: root.view-width * parent.width;
             height: root.view-height * parent.height;
-            background: transparent;
             border-width: 3px;
             border-color: root.running ? Theme.scroll-running : Theme.danger;
         }
@@ -198,28 +193,10 @@ export component ScrollToolbar inherits Window {
 
         ToolSeparator { }
 
-        ToolButton {
-            tip: "固定到屏幕";
-            commands: "M14 3 L21 10 L16 13 L14 21 L3 10 L11 7 Z M8.5 15.5 L3 21";
+        ImageActions {
             enabled: root.can-export && !root.busy;
             exporting: root.busy;
-            clicked => { root.action(4); }
-        }
-
-        ToolButton {
-            tip: "复制截图";
-            commands: "M8 8 H21 V21 H8 Z M8 16 H3 V3 H16 V8";
-            enabled: root.can-export && !root.busy;
-            exporting: root.busy;
-            clicked => { root.action(1); }
-        }
-
-        ToolButton {
-            tip: "保存截图";
-            commands: "M3 3 H17 L21 7 V21 H3 Z M7 3 V10 H16 V3 M7 21 V14 H17 V21";
-            enabled: root.can-export && !root.busy;
-            exporting: root.busy;
-            clicked => { root.action(2); }
+            action(id) => { root.action(id); }
         }
 
         ToolSeparator { }

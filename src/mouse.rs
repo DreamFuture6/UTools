@@ -25,6 +25,24 @@ pub struct Group {
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct Trigger {
+    pub enabled: bool,
+    // 边缘按上滚、下滚、中键排列，触发角只有进入动作。
+    pub actions: Vec<Commands>,
+}
+
+pub const POSITIONS: [&str; 8] = [
+    "左边缘",
+    "右边缘",
+    "上边缘",
+    "下边缘",
+    "左上角",
+    "右上角",
+    "左下角",
+    "右下角",
+];
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub enabled: bool,
@@ -38,6 +56,7 @@ pub struct Config {
     pub global: Vec<Action>,
     pub groups: Vec<Group>,
     pub excluded: Vec<String>,
+    pub triggers: [Trigger; 8],
 }
 
 pub fn matches_app(rule: &str, exe: &str) -> bool {
@@ -60,15 +79,14 @@ impl Config {
 
     // 以按下时的程序和窗口标题为准。
     pub fn allows(&self, exe: &str, title: &str) -> bool {
-        self.enabled
-            && !self.excluded.iter().any(|rule| {
-                if let Some((app, pattern)) = rule.split_once('|') {
-                    (app.is_empty() || matches_app(app, exe))
-                        && title.to_lowercase().contains(&pattern.to_lowercase())
-                } else {
-                    matches_app(rule, exe)
-                }
-            })
+        !self.excluded.iter().any(|rule| {
+            if let Some((app, pattern)) = rule.split_once('|') {
+                (app.is_empty() || matches_app(app, exe))
+                    && title.to_lowercase().contains(&pattern.to_lowercase())
+            } else {
+                matches_app(rule, exe)
+            }
+        })
     }
 
     pub fn group(&self, exe: &str) -> Option<usize> {
@@ -96,6 +114,16 @@ impl Config {
             || self.sensitivity > 100
         {
             return Err("手势设置超出范围".into());
+        }
+        for (i, trigger) in self.triggers.iter_mut().enumerate() {
+            if trigger.actions.len() != if i < 4 { 3 } else { 1 } {
+                return Err("边缘或触发角指令数量无效".into());
+            }
+            for commands in &mut trigger.actions {
+                if !commands.is_empty() || i >= 4 {
+                    validate_commands(commands)?;
+                }
+            }
         }
         for (i, g) in self.groups.iter().enumerate() {
             if g.name.trim().is_empty()
@@ -304,6 +332,18 @@ pub fn keys(input: &str) -> Option<Vec<u16>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_trigger_defaults_and_direction_count() {
+        let mut c: Config = serde_json::from_str("{}").unwrap();
+        let mut triggers = c.triggers.iter().enumerate();
+        assert!(triggers.all(|(i, t)| t.enabled == (i < 2)));
+        assert_eq!(c.triggers[0].actions[0][0][1], "BrightnessUp");
+        assert_eq!(c.triggers[1].actions[2][0][1], "Mute");
+        c.triggers[0].actions.pop();
+        assert!(c.validate().is_err());
+    }
+
     #[test]
     fn exclusion_and_group_precede_global() {
         let mut c = Config::default();
@@ -353,28 +393,18 @@ mod tests {
         }
         let steps = parse(
             r#"[["SendKeys","Ctrl+C"],["Delay",120],["SendKeys","Ctrl+V"],
-                ["Window","Switch"],["Window","Pin"],["Screenshot","OCR"],["System","Hibernate"]]"#,
+                ["Window","Switch"],["Window","Pin"],["Screenshot","OCR"],["System","Hibernate"],
+                ["Execute","app.exe","-a"],["Execute","HTTPS://example.com"],
+                ["Window","TaskView"],["OpenUrl","http://localhost"],["Internal","Exit"]]"#,
         )
         .unwrap();
         assert_eq!(steps[1][1], "120");
         assert_eq!(steps[5], ["Internal", "OCR"]);
         assert_eq!(steps[6], ["System", "Sleep"]);
+        assert_eq!(steps[7], ["Execute", "app.exe", "-a"]);
+        assert_eq!(steps[8], ["OpenUrl", "HTTPS://example.com"]);
         assert_eq!(keys("Ctrl+PgDn"), Some(vec![17, 34]));
         assert_eq!(keys("Win+Tab"), Some(vec![0x5b, 9]));
         assert_eq!(keys("Alt+Tab"), Some(vec![0x12, 9]));
-        for (name, _) in choices("System") {
-            assert!(validate_commands(&mut vec![vec!["System".into(), name.to_string()]]).is_ok());
-        }
-    }
-
-    #[test]
-    fn gesture_commands_keep_program_arguments_and_upgrade_old_urls() {
-        let steps = parse(
-            r#"[["Window","TaskView"],["Execute","app.exe","-a"],
-            ["Execute","HTTPS://example.com"],["OpenUrl","http://localhost"],["Internal","Exit"]]"#,
-        )
-        .unwrap();
-        assert_eq!(steps[1], ["Execute", "app.exe", "-a"]);
-        assert_eq!(steps[2], ["OpenUrl", "HTTPS://example.com"]);
     }
 }

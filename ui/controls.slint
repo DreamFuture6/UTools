@@ -64,6 +64,18 @@ export component ToolBar inherits ToolPanel {
     }
 }
 
+component ToolArrow inherits Path {
+    in property <bool> up;
+    width: 10px;
+    height: 6px;
+    viewbox-width: 10;
+    viewbox-height: 6;
+    commands: root.up ? "M1 5 L5 1 L9 5" : "M1 1 L5 5 L9 1";
+    stroke-width: 1.4px;
+    stroke-line-cap: round;
+    stroke-line-join: round;
+}
+
 // 自定义SpinBox控件
 export component ToolSpinBox inherits Rectangle {
     in property <int> minimum: 0;
@@ -72,7 +84,6 @@ export component ToolSpinBox inherits Rectangle {
     in property <bool> commit-on-finish: false;
     callback committed(int);
     in property <bool> enabled: true;
-    in property <bool> read-only: false;
     in property <string> labelText: "";
     // 倍速以十分之一为单位，保留现有整数双向绑定
     in property <bool> tenths: false;
@@ -80,16 +91,13 @@ export component ToolSpinBox inherits Rectangle {
     in-out property <int> value: root.minimum;
 
     in property <length> input-width: 64px;
-    in property <length> label-spacing: 5px;
 
-    property <length> label-offset: root.labelText == "" ? 0px : label.preferred-width + root.label-spacing;
-    property <bool> can-edit: root.enabled && !root.read-only;
+    property <length> label-offset: root.labelText == "" ? 0px : label.preferred-width + 5px;
 
     preferred-width: root.label-offset + root.input-width;
     height: 30px;
     horizontal-stretch: 0;
     vertical-stretch: 0;
-    background: transparent;
 
     pure function display-value() -> string {
         return root.tenths ? floor(root.value / 10) + "." + mod(root.value, 10) : "" + root.value;
@@ -100,7 +108,7 @@ export component ToolSpinBox inherits Rectangle {
     }
 
     function update-value(v: int) {
-        if root.can-edit {
+        if root.enabled {
             let next = clamp(v, root.minimum, root.maximum);
             if root.commit-on-finish {
                 let snapped = root.minimum + round((next - root.minimum) / root.step-size) * root.step-size;
@@ -154,9 +162,7 @@ export component ToolSpinBox inherits Rectangle {
             vertical-alignment: center;
 
             input-type: root.tenths ? InputType.decimal : InputType.number;
-            single-line: true;
             enabled: root.enabled;
-            read-only: root.read-only;
 
             accepted => {
                 if self.text.is-float() { root.update-value(root.parse-value(self.text)); }
@@ -178,15 +184,9 @@ export component ToolSpinBox inherits Rectangle {
             }
 
             key-pressed(e) => {
-                if e.text == Key.UpArrow {
-                    root.update-value(root.value + root.step-size);
-                    return EventResult.accept;
-                }
-                if e.text == Key.DownArrow {
-                    root.update-value(root.value - root.step-size);
-                    return EventResult.accept;
-                }
-                return EventResult.reject;
+                if e.text != Key.UpArrow && e.text != Key.DownArrow { return reject; }
+                root.update-value(root.value + (e.text == Key.UpArrow ? root.step-size : -root.step-size));
+                return accept;
             }
         }
 
@@ -206,25 +206,16 @@ export component ToolSpinBox inherits Rectangle {
             width: 20px;
             height: (root.height - 2px) / 2;
 
-            property <bool> available: root.can-edit && (i == 0 ? root.value < root.maximum : root.value > root.minimum);
+            property <bool> available: root.enabled && (i == 0 ? root.value < root.maximum : root.value > root.minimum);
 
             background: !self.available ? transparent :
                 touch.pressed ? Theme.button-pressed :
                 touch.has-hover ? Theme.button-hover :
                 transparent;
 
-            Path {
-                x: (parent.width - self.width) / 2;
-                y: (parent.height - self.height) / 2;
-                width: 10px;
-                height: 6px;
-                viewbox-width: 10;
-                viewbox-height: 6;
-                commands: i == 0 ? "M1 5 L5 1 L9 5" : "M1 1 L5 5 L9 1";
+            ToolArrow {
+                up: i == 0;
                 stroke: parent.available ? Theme.foreground : Theme.icon-disabled;
-                stroke-width: 1.4px;
-                stroke-line-cap: round;
-                stroke-line-join: round;
             }
 
             touch := ClickArea {
@@ -256,7 +247,6 @@ export component ToolCheckBox inherits Rectangle {
 
     width: 18px + root.label-spacing + label.preferred-width;
     height: 28px;
-    background: transparent;
 
     horizontal-stretch: 0;
     vertical-stretch: 0;
@@ -362,7 +352,6 @@ component ToolMenuList inherits Rectangle {
 
                 vertical-alignment: center;
                 overflow: elide;
-                wrap: no-wrap;
             }
 
             item-touch := ClickArea {
@@ -372,7 +361,14 @@ component ToolMenuList inherits Rectangle {
     }
 }
 
-// 自定义ComboBox控件
+// 截图窗口内的菜单避开两排工具栏，独立工具栏由宿主弹出菜单。
+export struct MenuBounds {
+    screen-height: length,
+    top: length,
+    bottom: length,
+    prefer-above: bool,
+}
+
 export component ToolComboBox inherits Rectangle {
     in property <[string]> model;
     in property <string> tip;
@@ -382,24 +378,19 @@ export component ToolComboBox inherits Rectangle {
     out property <string> current-value: root.current-index >= 0 && root.current-index < root.model.length ? root.model[root.current-index] : "";
     in property <length> font-size: 12px;
 
-    callback selected(string);
+    callback selected();
     // 独立工具栏没有容纳弹层的空间，由宿主在屏幕上展开菜单
     callback menu-request();
 
-    // 工具栏位置及屏幕可用空间
-    in property <length> screen-height;
-    in property <length> bars-top;
-    in property <length> bars-bottom;
-    in property <bool> prefer-above: false;
-
+    in property <MenuBounds> bounds;
     property <length> item-height: 28px;
     property <length> popup-gap: 4px;
 
-    property <length> above-space: max(0px, root.bars-top - root.popup-gap);
-    property <length> below-space: max(0px, root.screen-height - root.bars-bottom - root.popup-gap);
+    property <length> above-space: max(0px, root.bounds.top - root.popup-gap);
+    property <length> below-space: max(0px, root.bounds.screen-height - root.bounds.bottom - root.popup-gap);
 
     property <bool> open-above:
-        root.prefer-above
+        root.bounds.prefer-above
         ? (root.above-space >= 36px
         || root.above-space >= root.below-space)
         : (root.below-space < 36px
@@ -437,33 +428,19 @@ export component ToolComboBox inherits Rectangle {
 
         vertical-alignment: center;
         overflow: elide;
-        wrap: no-wrap;
     }
 
-    // 下拉箭头
-    Path {
+    ToolArrow {
         x: root.width - 18px;
-        y: (root.height - self.height) / 2;
-
-        width: 10px;
-        height: 6px;
-
-        viewbox-width: 10;
-        viewbox-height: 6;
-
-        commands: popup.is-open ? "M1 5 L5 1 L9 5" : "M1 1 L5 5 L9 1";
-
+        up: popup.is-open;
         stroke: root.enabled ? Theme.foreground : Theme.icon-disabled;
-        stroke-width: 1.4px;
-        stroke-line-cap: round;
-        stroke-line-join: round;
     }
 
     touch := ClickArea {
         enabled: root.enabled;
 
         clicked => {
-            if root.screen-height == 0px { root.menu-request(); }
+            if root.bounds.screen-height == 0px { root.menu-request(); }
             else if popup.is-open { popup.close(); }
             else if root.popup-height >= 36px { popup.show(); }
         }
@@ -476,7 +453,7 @@ export component ToolComboBox inherits Rectangle {
     // 下拉列表
     popup := PopupWindow {
         x: 0px;
-        y: root.open-above ? root.bars-top - root.absolute-position.y - self.height - root.popup-gap : root.bars-bottom - root.absolute-position.y + root.popup-gap;
+        y: root.open-above ? root.bounds.top - root.absolute-position.y - self.height - root.popup-gap : root.bounds.bottom - root.absolute-position.y + root.popup-gap;
 
         width: root.width;
         height: root.popup-height;
@@ -491,7 +468,7 @@ export component ToolComboBox inherits Rectangle {
             selected(index) => {
                 root.current-index = index;
                 popup.close();
-                root.selected(root.model[index]);
+                root.selected();
             }
         }
     }
@@ -512,13 +489,12 @@ export component ToolMenu inherits Window {
     in property <[string]> model;
     in property <int> current-index;
     out property <float> content-height: list.preferred-height / 1px;
-    callback selected(int);
+    callback selected <=> list.selected;
 
     list := ToolMenuList {
         model: root.model;
         current-index: root.current-index;
         font-size: root.font-size;
-        selected(index) => { root.selected(index); }
     }
 }
 
@@ -551,11 +527,8 @@ export component ColorStrip inherits Rectangle {
 
 // 工具栏分割线组件
 export component ToolSeparator inherits Rectangle {
-    in-out property <length> _width: 11px;
-
-    width: _width;
+    width: 11px;
     height: 32px;
-    background: transparent;
 
     Rectangle {
         width: 1.5px;
@@ -582,7 +555,6 @@ export component ToolButton inherits Rectangle {
 
     width: 32px;
     height: 32px;
-    border-width: 0px;
     border-radius: 3px;
     background: !root.enabled ? transparent :
         touch.pressed ? Theme.button-pressed :
@@ -593,7 +565,6 @@ export component ToolButton inherits Rectangle {
     Rectangle {
         width: 20px;
         height: 20px;
-        background: transparent;
 
         Path {
             viewbox-width: 24;
@@ -612,7 +583,28 @@ export component ToolButton inherits Rectangle {
     }
 
     // 合成截图时同时移除悬停提示
-    if !root.exporting && !touch.pressed: Tooltip {
+    if root.tip != "" && !root.exporting && !touch.pressed: Tooltip {
         text: @markdown("\{root.tip}");
+    }
+}
+
+// 截图与长截图共用相同的导出动作编号。
+export component ImageActions inherits HorizontalLayout {
+    in property <[string]> shortcuts;
+    in property <bool> enabled: true;
+    in property <bool> exporting;
+    callback action(int);
+    spacing: 4px;
+
+    for item[i] in [
+        { id: 4, tip: "固定到屏幕", path: "M14 3 L21 10 L16 13 L14 21 L3 10 L11 7 Z M8.5 15.5 L3 21" },
+        { id: 1, tip: "复制截图", path: "M8 8 H21 V21 H8 Z M8 16 H3 V3 H16 V8" },
+        { id: 2, tip: "保存截图", path: "M3 3 H17 L21 7 V21 H3 Z M7 3 V10 H16 V3 M7 21 V14 H17 V21" }
+    ]: ToolButton {
+        tip: item.tip + (root.shortcuts.length > i ? " (" + root.shortcuts[i] + ")" : "");
+        commands: item.path;
+        enabled: root.enabled;
+        exporting: root.exporting;
+        clicked => { root.action(item.id); }
     }
 }

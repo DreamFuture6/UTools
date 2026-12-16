@@ -6,6 +6,8 @@ import {
     ToolSpinBox,
     ToolCheckBox,
     ToolComboBox,
+    MenuBounds,
+    ImageActions,
     ColorStrip,
     ToolSeparator,
     ToolButton,
@@ -28,7 +30,6 @@ export struct InkLabel {
 
 export component Capture inherits Window {
     no-frame: true;
-    full-screen: false;
     always-on-top: true;
     resize-border-width: 0px;
     title: "";
@@ -116,13 +117,17 @@ export component Capture inherits Window {
         }
     }
 
-    function select-tool(value: int) {
-        root.finish-text();
-
+    function cancel-stroke() {
         if root.drawing {
             root.draw-event(3, 0, 0);
             root.drawing = false;
         }
+    }
+
+    function select-tool(value: int) {
+        root.finish-text();
+
+        root.cancel-stroke();
         root.active-tool = root.active-tool == value ? 0 : value;
         keys.focus();
     }
@@ -142,6 +147,13 @@ export component Capture inherits Window {
         ? root.bottom + 6px
         : root.top - root.bars-height - 6px));
 
+    property <MenuBounds> menu-bounds: {
+        screen-height: root.height,
+        top: root.bars-y,
+        bottom: root.bars-y + root.bars-height,
+        prefer-above: root.bars-y < root.top,
+    };
+
     // 测量实际字体尺寸，避免用字符数量猜测水印宽度
     out property <float> watermark-text-width: watermark-meter.preferred-width / 1px;
     out property <float> watermark-text-height: watermark-meter.preferred-height / 1px;
@@ -152,7 +164,6 @@ export component Capture inherits Window {
         font-family: root.font-name;
         font-size: root.watermark-size * 1px;
         font-weight: 400;
-        wrap: no-wrap;
     }
 
     /* =================================
@@ -161,6 +172,8 @@ export component Capture inherits Window {
     in property <bool> quick;
     in property <bool> show-guides;
     in property <bool> show-magnifier;
+    in property <int> snap-mode: 2;
+    callback probe(float, float);
     in property <[string]> shortcuts;
     in property <image> magnifier-image;
     in property <color> pixel-color: #000000;
@@ -194,31 +207,40 @@ export component Capture inherits Window {
      * ================================= */
     in property <image> snapshot;
 
-    // 选区相关属性
-    property <length> x0;
-    property <length> y0;
-    property <length> x1;
-    property <length> y1;
-    property <length> left: min(root.x0, root.x1);
-    property <length> top: min(root.y0, root.y1);
-    property <length> right: max(root.x0, root.x1);
-    property <length> bottom: max(root.y0, root.y1);
+    // 反向框选时两个端点可以交叉，绘制和导出只读有序边界。
+    property <Point> corner-a;
+    property <Point> corner-b;
+    property <length> left: min(root.corner-a.x, root.corner-b.x);
+    property <length> top: min(root.corner-a.y, root.corner-b.y);
+    property <length> right: max(root.corner-a.x, root.corner-b.x);
+    property <length> bottom: max(root.corner-a.y, root.corner-b.y);
+    property <length> center-x: (root.left + root.right) / 2;
+    property <length> center-y: (root.top + root.bottom) / 2;
     property <bool> selected: false;
     property <bool> dragging: root.drag-mode != 0;
+    property <bool> can-preview: !root.selected && !root.dragging;
 
-    property <int> drag-mode: 0; // 0=无操作，1=初次框选，2=移动，3~10=左上、上、右上、右、右下、下、左下、左
+    property <int> drag-mode: 0; // 0=无操作，1=初次框选，2=移动，3~10=调整边界，11=按下吸附区域
 
-    // 拖动开始时的选区边界
-    property <length> start-left;
-    property <length> start-top;
-    property <length> start-right;
-    property <length> start-bottom;
+    // 悬停或按下吸附框时保留整屏遮罩，单击确认或开始拖动后才露出选区。
+    property <bool> selecting: root.selected || (root.dragging && root.drag-mode != 11);
+    out property <bool> over-preview: capture-area.over-preview;
+    public function preview(l: float, t: float, r: float, b: float) {
+        if root.can-preview && capture-area.has-hover {
+            root.corner-a = { x: l * root.width, y: t * root.height };
+            root.corner-b = { x: r * root.width, y: b * root.height };
+        }
+    }
+
+    // 移动和缩放始终相对于按下时的选区，避免累积偏差。
+    property <Point> start-min;
+    property <Point> start-max;
 
     // 边框命中范围及最小选区尺寸
     property <length> hit-size: 6px;
     property <length> min-size: 2px;
 
-    // 0=取消，1=复制，2=保存，3=复制颜色值，4=固定到屏幕，5=文字识别
+    // 0=取消，1=复制，2=保存，3=复制颜色值，4=固定到屏幕，5=文字识别，6=二维码
     // 后四项为归一化选区边界
     callback done(int, float, float, float, float);
 
@@ -235,121 +257,87 @@ export component Capture inherits Window {
         root.reset-edit();
         root.selected = false;
         root.drag-mode = 0;
-        root.x0 = 0px;
-        root.x1 = 0px;
-        root.y0 = 0px;
-        root.y1 = 0px;
+        root.clear-corners();
         keys.focus();
+    }
+
+    function clear-corners() {
+        root.corner-a = { x: 0px, y: 0px };
+        root.corner-b = root.corner-a;
     }
 
     // 结束截图操作，根据操作类型传递归一化选区坐标，执行取消、复制或保存
     public function finish(action: int) {
-        if action == 1 || action == 2 || action == 4 || action == 5 {
+        let skip-crop = action == 0 || action == 3;
+        if !skip-crop {
             root.finish-text();
         } else {
             root.text-editing = false;
             root.edit-text = "";
         }
 
-        if root.drawing {
-            root.draw-event(3, 0, 0);
-            root.drawing = false;
-        }
-        if action == 0 || action == 3 || root.selected {
+        root.cancel-stroke();
+        if skip-crop || root.selected {
             root.done(action, root.crop-left, root.crop-top, root.crop-right, root.crop-bottom);
         }
     }
 
-    // 检测鼠标所在区域，判断当前操作为初次框选、移动、八方向缩放或无操作
+    // 小选区的命中区域可能重叠，优先角点，其次边中点，最后是边框移动。
     pure function hit-test(mx: length, my: length) -> int {
-        if !root.selected {
-            return 1;
-        }
+        if !root.selected { return 1; }
+        let margin = root.hit-size;
+        if mx < root.left - margin || mx > root.right + margin ||
+           my < root.top - margin || my > root.bottom + margin { return 0; }
 
-        // 排除选区边框以外的区域
-        if mx < root.left - root.hit-size || mx > root.right + root.hit-size || my < root.top - root.hit-size || my > root.bottom + root.hit-size {
-            return 0;
-        }
-
-        // 四个角落
-        if abs(mx - root.left) <= root.hit-size && abs(my - root.top) <= root.hit-size {
-            return 3;
-        }
-        if abs(mx - root.right) <= root.hit-size && abs(my - root.top) <= root.hit-size {
-            return 5;
-        }
-        if abs(mx - root.right) <= root.hit-size && abs(my - root.bottom) <= root.hit-size {
-            return 7;
-        }
-        if abs(mx - root.left) <= root.hit-size && abs(my - root.bottom) <= root.hit-size {
-            return 9;
-        }
-
-        // 上下边框的中心
-        if abs(mx - (root.left + root.right) / 2) <= root.hit-size {
-            if abs(my - root.top) <= root.hit-size {
-                return 4;
-            }
-            if abs(my - root.bottom) <= root.hit-size {
-                return 8;
-            }
-        }
-
-        // 左右边框的中心
-        if abs(my - (root.top + root.bottom) / 2) <= root.hit-size {
-            if abs(mx - root.right) <= root.hit-size {
-                return 6;
-            }
-            if abs(mx - root.left) <= root.hit-size {
-                return 10;
-            }
-        }
-
-        // 其余边框位置用于移动选区
-        if abs(mx - root.left) <= root.hit-size || abs(mx - root.right) <= root.hit-size || abs(my - root.top) <= root.hit-size || abs(my - root.bottom) <= root.hit-size {
-            return 2;
-        }
-
-        // 选区内部不执行任何操作
-        return 0;
+        let left = abs(mx - root.left) <= margin;
+        let right = abs(mx - root.right) <= margin;
+        let top = abs(my - root.top) <= margin;
+        let bottom = abs(my - root.bottom) <= margin;
+        if top && (left || right) { return left ? 3 : 5; }
+        if bottom && (left || right) { return right ? 7 : 9; }
+        if (top || bottom) && abs(mx - root.center-x) <= margin { return top ? 4 : 8; }
+        if (left || right) && abs(my - root.center-y) <= margin { return right ? 6 : 10; }
+        return left || right || top || bottom ? 2 : 0;
     }
 
-    // 根据拖动模式及鼠标偏移量实时更新选区坐标，并限制选区尺寸和屏幕边界
-    function update-selection(dx: length, dy: length) {
+    function update-selection() {
+        let dx = capture-area.mouse-x - capture-area.pressed-x;
+        let dy = capture-area.mouse-y - capture-area.pressed-y;
+        if root.drag-mode == 11 {
+            if abs(dx) < root.min-size && abs(dy) < root.min-size { return; }
+            root.drag-mode = 1;
+            root.corner-a = { x: capture-area.pressed-x, y: capture-area.pressed-y };
+        }
 
-        if root.drag-mode == 0 { return; }
-
-        // 初次框选
-        if root.drag-mode == 1 {
-            root.x1 = max(0px, min(root.x0 + dx, root.width));
-            root.y1 = max(0px, min(root.y0 + dy, root.height));
+        let mode = root.drag-mode;
+        if mode == 1 {
+            root.corner-b = {
+                x: clamp(root.corner-a.x + dx, 0px, root.width),
+                y: clamp(root.corner-a.y + dy, 0px, root.height),
+            };
             return;
         }
 
-        // 整体移动，保持选区尺寸不变
-        if root.drag-mode == 2 {
-            root.x0 = max(0px, min(root.start-left + dx, root.width - (root.start-right - root.start-left)));
-            root.y0 = max(0px, min(root.start-top + dy, root.height - (root.start-bottom - root.start-top)));
-            root.x1 = root.x0 + root.start-right - root.start-left;
-            root.y1 = root.y0 + root.start-bottom - root.start-top;
+        let a = root.start-min;
+        let b = root.start-max;
+        if mode == 2 {
+            let x = max(0px, min(a.x + dx, root.width - (b.x - a.x)));
+            let y = max(0px, min(a.y + dy, root.height - (b.y - a.y)));
+            root.corner-a = { x: x, y: y };
+            root.corner-b = { x: x + b.x - a.x, y: y + b.y - a.y };
             return;
         }
 
-        // 调整左边界
-        if root.drag-mode == 3 || root.drag-mode == 9 || root.drag-mode == 10 {
-            root.x0 = max(0px, min(root.start-left + dx, root.start-right - root.min-size));
+        // 3 到 10 从左上角起顺时针编号，每次只移动命中的边。
+        if mode == 3 || mode == 9 || mode == 10 {
+            root.corner-a.x = max(0px, min(a.x + dx, b.x - root.min-size));
+        } else if mode >= 5 && mode <= 7 {
+            root.corner-b.x = min(root.width, max(b.x + dx, a.x + root.min-size));
         }
-        // 调整右边界
-        if root.drag-mode == 5 || root.drag-mode == 6 || root.drag-mode == 7 {
-            root.x1 = min(root.width, max(root.start-right + dx, root.start-left + root.min-size));
-        }
-        // 调整上边界
-        if root.drag-mode == 3 || root.drag-mode == 4 || root.drag-mode == 5 {
-            root.y0 = max(0px, min(root.start-top + dy, root.start-bottom - root.min-size));
-        }
-        // 调整下边界
-        if root.drag-mode == 7 || root.drag-mode == 8 || root.drag-mode == 9 {
-            root.y1 = min(root.height, max(root.start-bottom + dy, root.start-top + root.min-size));
+        if mode >= 3 && mode <= 5 {
+            root.corner-a.y = max(0px, min(a.y + dy, b.y - root.min-size));
+        } else if mode >= 7 && mode <= 9 {
+            root.corner-b.y = min(root.height, max(b.y + dy, a.y + root.min-size));
         }
     }
 
@@ -358,8 +346,6 @@ export component Capture inherits Window {
         x: 0px;
         y: 0px;
         z: 100;
-        width: root.width;
-        height: root.height;
         background: #ffffff;
         clip: true;
 
@@ -375,7 +361,6 @@ export component Capture inherits Window {
             color: #000000;
             horizontal-alignment: center;
             vertical-alignment: center;
-            wrap: no-wrap;
         }
     }
 
@@ -404,8 +389,6 @@ export component Capture inherits Window {
     forward-focus: keys;
 
     keys := FocusScope {
-        width: 100%;
-        height: 100%;
         visible: !root.watermark-mask;
         focus-on-click: false;
 
@@ -423,7 +406,6 @@ export component Capture inherits Window {
             y: root.top;
             width: max(0px, root.right - root.left);
             height: max(0px, root.bottom - root.top);
-            background: transparent;
             clip: true;
 
             Path {
@@ -459,23 +441,21 @@ export component Capture inherits Window {
 
                 horizontal-alignment: label.center ? TextHorizontalAlignment.center : TextHorizontalAlignment.left;
                 vertical-alignment: label.center ? TextVerticalAlignment.center : TextVerticalAlignment.top;
-                wrap: no-wrap;
-                overflow: clip;
             }
         }
 
-        // 四块遮罩只覆盖选区外
+        // 选区遮罩
         Rectangle { // 上方遮罩
             visible: !root.exporting;
             x: 0px;
             y: 0px;
             width: root.width;
-            height: root.top;
+            height: root.selecting ? root.top : root.height;
             background: Theme.selection-mask;
         }
 
         Rectangle { // 下方遮罩
-            visible: !root.exporting;
+            visible: root.selecting && !root.exporting;
             x: 0px;
             y: root.bottom;
             width: root.width;
@@ -484,7 +464,7 @@ export component Capture inherits Window {
         }
 
         Rectangle { // 左侧遮罩
-            visible: !root.exporting;
+            visible: root.selecting && !root.exporting;
             x: 0px;
             y: root.top;
             width: root.left;
@@ -493,7 +473,7 @@ export component Capture inherits Window {
         }
 
         Rectangle { // 右侧遮罩
-            visible: !root.exporting;
+            visible: root.selecting && !root.exporting;
             x: root.right;
             y: root.top;
             width: root.width - root.right;
@@ -503,14 +483,20 @@ export component Capture inherits Window {
 
         // 选取边框 及 拖拽点
         Rectangle {
-            visible: (root.dragging || root.selected) && !root.exporting;
+            visible: (root.dragging || root.selected || capture-area.over-preview) && !root.exporting;
             x: root.left;
             y: root.top;
             width: root.right - root.left;
             height: root.bottom - root.top;
-            background: transparent;
-            border-width: 1px;
+            border-width: root.selecting ? 1px : 0px;
             border-color: Theme.selection-border;
+            if !root.selecting: Path {
+                fit: fill;
+                commands: "M0 0H1V1H0Z";
+                stroke: Theme.selection-border;
+                stroke-width: 1px;
+                stroke-dash-array: [5px, 3px];
+            }
         }
 
         for i in 8: Rectangle {
@@ -520,8 +506,8 @@ export component Capture inherits Window {
             background: white;
             border-color: Theme.selection-border;
             border-width: 1px;
-            x: (i == 0 || i == 6 || i == 7 ? root.left : i == 1 || i == 5 ? (root.left + root.right) / 2 : root.right) - self.width / 2;
-            y: (i == 0 || i == 1 || i == 2 ? root.top : i == 3 || i == 7 ? (root.top + root.bottom) / 2 : root.bottom) - self.height / 2;
+            x: (i == 0 || i >= 6 ? root.left : i == 1 || i == 5 ? root.center-x : root.right) - self.width / 2;
+            y: (i <= 2 ? root.top : i == 3 || i == 7 ? root.center-y : root.bottom) - self.height / 2;
         }
 
         // 水平辅助线
@@ -569,8 +555,6 @@ export component Capture inherits Window {
                 font-weight: root.text-bold ? 700 : 400;
                 font-italic: root.text-italic;
 
-                vertical-alignment: TextVerticalAlignment.top;
-                wrap: no-wrap;
                 single-line: false;
 
                 key-pressed(e) => {
@@ -586,53 +570,60 @@ export component Capture inherits Window {
         capture-area := TouchArea {
             x: 0px;
             y: 0px;
-            width: 100%;
-            height: 100%;
 
-            property <int> cursor-mode: root.drag-mode != 0 ? root.drag-mode : root.hit-test(self.mouse-x, self.mouse-y);
-            property <bool> inside-selection: root.selected && self.mouse-x >= root.left && self.mouse-x <= root.right && self.mouse-y >= root.top && self.mouse-y <= root.bottom;
+            property <int> hit: root.hit-test(self.mouse-x, self.mouse-y);
+            property <int> cursor-mode: root.dragging ? root.drag-mode : self.hit;
+            property <bool> tool-hit: root.active-tool != 0 && self.hit == 0 &&
+                self.mouse-x >= root.left && self.mouse-x <= root.right &&
+                self.mouse-y >= root.top && self.mouse-y <= root.bottom;
+            property <bool> over-preview: !root.selected && self.has-hover &&
+                self.mouse-x >= root.left && self.mouse-x < root.right &&
+                self.mouse-y >= root.top && self.mouse-y < root.bottom;
+
+            changed has-hover => {
+                if !self.has-hover && root.can-preview {
+                    root.clear-corners();
+                }
+            }
 
             // 根据鼠标所在位置动态切换光标
-            mouse-cursor: root.active-tool != 0 && self.cursor-mode == 0 && self.inside-selection
+            mouse-cursor: !root.dragging && self.tool-hit
                 ? (root.active-tool == 5 ? MouseCursor.text : MouseCursor.crosshair)
                 : self.cursor-mode == 1 ? MouseCursor.crosshair :
                 self.cursor-mode == 2 ? MouseCursor.move :
-                self.cursor-mode == 3 ? MouseCursor.nwse-resize :
-                self.cursor-mode == 4 ? MouseCursor.ns-resize :
-                self.cursor-mode == 5 ? MouseCursor.nesw-resize :
-                self.cursor-mode == 6 ? MouseCursor.ew-resize :
-                self.cursor-mode == 7 ? MouseCursor.nwse-resize :
-                self.cursor-mode == 8 ? MouseCursor.ns-resize :
-                self.cursor-mode == 9 ? MouseCursor.nesw-resize :
-                self.cursor-mode == 10 ? MouseCursor.ew-resize :
+                self.cursor-mode == 3 || self.cursor-mode == 7 ? MouseCursor.nwse-resize :
+                self.cursor-mode == 4 || self.cursor-mode == 8 ? MouseCursor.ns-resize :
+                self.cursor-mode == 5 || self.cursor-mode == 9 ? MouseCursor.nesw-resize :
+                self.cursor-mode == 6 || self.cursor-mode == 10 ? MouseCursor.ew-resize :
                 MouseCursor.default;
 
             // 处理鼠标按下、松开及中断事件，管理选区创建、移动和缩放状态
             pointer-event(e) => {
-                // 右键取消截图
+                if e.kind == PointerEventKind.move {
+                    if root.can-preview && !root.quick && root.snap-mode < 2 {
+                        root.probe(root.sample-u, root.sample-v);
+                    }
+                    return;
+                }
+                if e.kind == PointerEventKind.cancel {
+                    if root.drawing {
+                        root.cancel-stroke();
+                    } else {
+                        root.drag-mode = 0;
+                        if !root.selected { root.reset(); }
+                    }
+                    return;
+                }
                 if e.kind == PointerEventKind.down && e.button == PointerEventButton.right {
                     root.finish(0);
                     return;
                 }
-                if root.drawing && e.kind == PointerEventKind.cancel {
-                    root.draw-event(3, 0, 0);
-                    root.drawing = false;
-                    return;
-                }
-                if root.drawing && e.kind == PointerEventKind.up && e.button == PointerEventButton.left {
-                    root.draw-event(2, self.mouse-x / root.width, self.mouse-y / root.height);
-                    root.drawing = false;
-                    return;
-                }
+                if e.button != PointerEventButton.left { return; }
 
-                // 鼠标按下
-                if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                if e.kind == PointerEventKind.down {
                     root.finish-text();
                     keys.focus();
-
-                    // 边框仍交给原有移动/缩放逻辑
-                    if root.active-tool != 0 && self.inside-selection && root.hit-test(self.mouse-x, self.mouse-y) == 0 {
-
+                    if self.tool-hit {
                         if root.active-tool == 5 {
                             root.edit-x = self.mouse-x;
                             root.edit-y = self.mouse-y;
@@ -641,38 +632,32 @@ export component Capture inherits Window {
                             text-editor.focus();
                         } else if root.active-tool != 7 {
                             root.drawing = true;
-                            root.draw-event(0, self.mouse-x / root.width, self.mouse-y / root.height);
+                            root.draw-event(0, root.sample-u, root.sample-v);
                         }
                         return;
                     }
-                    root.drag-mode = root.hit-test(self.mouse-x, self.mouse-y);
-                    if root.drag-mode == 0 {
+
+                    root.drag-mode = self.over-preview ? 11 : self.hit;
+                    if root.drag-mode == 1 {
+                        root.corner-a = {
+                            x: clamp(self.mouse-x, 0px, root.width),
+                            y: clamp(self.mouse-y, 0px, root.height),
+                        };
+                        root.corner-b = root.corner-a;
+                    } else if root.dragging && root.selected {
+                        root.start-min = { x: root.left, y: root.top };
+                        root.start-max = { x: root.right, y: root.bottom };
+                        root.corner-a = root.start-min;
+                        root.corner-b = root.start-max;
+                    }
+                } else if e.kind == PointerEventKind.up {
+                    if root.drawing {
+                        root.draw-event(2, root.sample-u, root.sample-v);
+                        root.drawing = false;
                         return;
                     }
-                    if root.drag-mode == 1 {
-                        // 创建新的选区
-                        root.x0 = max(0px, min(self.mouse-x, root.width));
-                        root.y0 = max(0px, min(self.mouse-y, root.height));
-                        root.x1 = root.x0;
-                        root.y1 = root.y0;
-                    } else {
-                        // 保存拖动之前的选区边界
-                        root.start-left = root.left;
-                        root.start-top = root.top;
-                        root.start-right = root.right;
-                        root.start-bottom = root.bottom;
-
-                        // 统一坐标方向
-                        root.x0 = root.start-left;
-                        root.y0 = root.start-top;
-                        root.x1 = root.start-right;
-                        root.y1 = root.start-bottom;
-                    }
-                }
-
-                // 鼠标松开
-                if e.kind == PointerEventKind.up && e.button == PointerEventButton.left && root.drag-mode != 0 {
-                    root.update-selection(self.mouse-x - self.pressed-x, self.mouse-y - self.pressed-y);
+                    if !root.dragging { return; }
+                    root.update-selection();
                     let first = !root.selected;
                     root.selected = root.right - root.left >= root.min-size && root.bottom - root.top >= root.min-size;
                     root.drag-mode = 0;
@@ -683,24 +668,13 @@ export component Capture inherits Window {
                         if root.quick { root.finish(5); }
                     }
                 }
-
-                // 鼠标事件中断
-                if e.kind == PointerEventKind.cancel {
-                    root.drag-mode = 0;
-                    if !root.selected {
-                        root.reset();
-                    }
-                }
             }
 
-            // 根据鼠标实时移动的偏移量更新选区位置及大小
             moved => {
                 if root.drawing {
-                    root.draw-event(1, self.mouse-x / root.width, self.mouse-y / root.height);
-                    return;
-                }
-                if root.dragging {
-                    root.update-selection(self.mouse-x - self.pressed-x, self.mouse-y - self.pressed-y);
+                    root.draw-event(1, root.sample-u, root.sample-v);
+                } else if root.dragging {
+                    root.update-selection();
                 }
             }
 
@@ -755,7 +729,6 @@ export component Capture inherits Window {
 
             ToolSeparator { }
 
-            // 撤销
             ToolButton {
                 exporting: root.exporting;
                 tip: "撤销 (" + root.shortcuts[7] + ")";
@@ -771,67 +744,48 @@ export component Capture inherits Window {
 
             ToolSeparator { }
 
-            // 文字识别
             ToolButton {
                 exporting: root.exporting;
                 tip: "文字识别";
                 commands: "M8 3 H3 V8 M16 3 H21 V8 M3 16 V21 H8 M21 16 V21 H16 M7 17 L12 6 L17 17 M9 13 H15";
                 clicked => { root.finish(5); }
             }
-
-            // 长截图
             ToolButton {
                 exporting: root.exporting;
                 tip: "长截图";
                 commands: "M7 3 H3 V9 M17 3 H21 V9 M3 15 V21 H7 M21 15 V21 H17 M12 4 V20 M8 8 L12 4 L16 8 M8 16 L12 20 L16 16";
                 clicked => { root.scroll-request(); }
             }
-            // 录制屏幕
             ToolButton {
                 exporting: root.exporting;
                 tip: "录制屏幕";
                 commands: "M2 5 H16 V19 H2 Z M16 10 L22 6 V18 L16 14 Z";
                 clicked => { root.record-request(); }
             }
-
-            ToolSeparator { }
-
-            // 固定到屏幕
             ToolButton {
                 exporting: root.exporting;
-                tip: "固定到屏幕 (" + root.shortcuts[6] + ")";
-                commands: "M14 3 L21 10 L16 13 L14 21 L3 10 L11 7 Z M8.5 15.5 L3 21";
-                clicked => { root.finish(4); }
-            }
-
-            // 复制截图
-            ToolButton {
-                exporting: root.exporting;
-                tip: "复制截图 (" + root.shortcuts[4] + ")";
-                commands: "M8 8 H21 V21 H8 Z M8 16 H3 V3 H16 V8";
-                clicked => { root.finish(1); }
-            }
-
-            // 保存截图
-            ToolButton {
-                exporting: root.exporting;
-                tip: "保存截图 (" + root.shortcuts[5] + ")";
-                commands: "M3 3 H17 L21 7 V21 H3 Z M7 3 V10 H16 V3 M7 21 V14 H17 V21";
-                clicked => { root.finish(2); }
+                tip: "识别二维码";
+                commands: "M3 3 H10 V10 H3 Z M14 3 H21 V10 H14 Z M3 14 H10 V21 H3 Z M5.5 6.5 H7.5 M16.5 6.5 H18.5 M5.5 17.5 H7.5 M13 14 H17 V17 H21 V21 H18 M14 17 V21 H16 M20 13 V15";
+                clicked => { root.finish(6); }
             }
 
             ToolSeparator { }
 
-            // 重选区域
+            ImageActions {
+                shortcuts: [root.shortcuts[6], root.shortcuts[4], root.shortcuts[5]];
+                exporting: root.exporting;
+                action(id) => { root.finish(id); }
+            }
+
+            ToolSeparator { }
+
             ToolButton {
                 exporting: root.exporting;
-                tip: "重选滚动截图";
+                tip: "重选区域";
                 stroke-width: 1.8px;
                 commands: "M6 1 V18 H23 M1 6 H18 V23";
                 clicked => { root.reset(); }
             }
-
-            // 取消截图
             ToolButton {
                 exporting: root.exporting;
                 tip: "取消 (" + root.shortcuts[8] + ")";
@@ -845,8 +799,8 @@ export component Capture inherits Window {
         // 二级工具栏
         ToolBar {
             horizontal-padding: 10px;
-            visible: root.selected && !root.dragging && root.active-tool != 0 && !root.exporting;
-            limit-width: root.width - root.work-left - root.work-right;
+            visible: toolbar.visible && root.active-tool != 0;
+            limit-width: toolbar.limit-width;
             x: max(root.work-left, min(root.right - self.width, root.width - root.work-right - self.width));
             y: root.bars-y + 46px;
 
@@ -917,13 +871,10 @@ export component Capture inherits Window {
 
                 ToolComboBox {
                     width: 160px;
-                    screen-height: root.height;
-                    bars-top: root.bars-y;
-                    bars-bottom: root.bars-y + root.bars-height;
-                    prefer-above: root.bars-y < root.top;
+                    bounds: root.menu-bounds;
                     model: root.font-list;
                     current-index <=> root.font-index;
-                    selected(value) => {
+                    selected => {
                         if root.text-editing { text-editor.focus(); }
                         else { keys.focus(); }
                     }
@@ -934,28 +885,18 @@ export component Capture inherits Window {
                 spacing: 10px;
                 cross-axis-alignment: center;
 
-                // 额外间隔
-                Rectangle {
-                    width: 0px;
-                    background: transparent;
-                }
+                padding-left: 10px;
 
                 ToolComboBox {
                     width: 70px;
-                    screen-height: root.height;
-                    bars-top: root.bars-y;
-                    bars-bottom: root.bars-y + root.bars-height;
-                    prefer-above: root.bars-y < root.top;
+                    bounds: root.menu-bounds;
                     model: ["1, 2, 3", "A, B, C"];
                     current-index <=> root.serial-format;
                 }
 
                 ToolComboBox {
                     width: 72px;
-                    screen-height: root.height;
-                    bars-top: root.bars-y;
-                    bars-bottom: root.bars-y + root.bars-height;
-                    prefer-above: root.bars-y < root.top;
+                    bounds: root.menu-bounds;
                     model: ["实心圆", "空心圆", "纯文字"];
                     current-index <=> root.serial-style;
                 }
@@ -973,10 +914,7 @@ export component Capture inherits Window {
 
                 ToolComboBox {
                     width: 64px;
-                    screen-height: root.height;
-                    bars-top: root.bars-y;
-                    bars-bottom: root.bars-y + root.bars-height;
-                    prefer-above: root.bars-y < root.top;
+                    bounds: root.menu-bounds;
                     model: ["斜上", "斜下", "水平"];
                     current-index <=> root.watermark-position;
                 }
@@ -1020,10 +958,7 @@ export component Capture inherits Window {
 
                 ToolComboBox {
                     width: 78px;
-                    screen-height: root.height;
-                    bars-top: root.bars-y;
-                    bars-bottom: root.bars-y + root.bars-height;
-                    prefer-above: root.bars-y < root.top;
+                    bounds: root.menu-bounds;
                     model: ["画笔", "矩形"];
                     current-index <=> root.effect-shape;
                 }
@@ -1042,10 +977,7 @@ export component Capture inherits Window {
 
                     ToolComboBox {
                         width: 86px;
-                        screen-height: root.height;
-                        bars-top: root.bars-y;
-                        bars-bottom: root.bars-y + root.bars-height;
-                        prefer-above: root.bars-y < root.top;
+                        bounds: root.menu-bounds;
                         model: ["马赛克", "模糊"];
                         current-index <=> root.mosaic-mode;
                     }
@@ -1060,7 +992,7 @@ export component Capture inherits Window {
             }
 
             if root.active-tool >= 1 && root.active-tool <= 7: ToolSeparator {
-                _width: 17px;
+                width: 17px;
             }
             if root.active-tool >= 1 && root.active-tool <= 7: ColorStrip {
                 value <=> root.pen-color;
@@ -1074,23 +1006,14 @@ export component Capture inherits Window {
             width: 151px;
             height: 213px;
 
-            property <length> offset: 18px;
-
-            // 水平方向自动避让屏幕边缘
-            x: max(0px, min(
-                root.width - self.width,
-                capture-area.mouse-x + self.offset + self.width <= root.width
-                ? capture-area.mouse-x + self.offset
-                : capture-area.mouse-x - self.offset - self.width));
-
-            // 垂直方向自动避让屏幕边缘
-            y: max(0px, min(
-                root.height - self.height,
-                capture-area.mouse-y + self.offset + self.height <= root.height
-                ? capture-area.mouse-y + self.offset
-                : capture-area.mouse-y - self.offset - self.height));
-
-            background: transparent;
+            // 优先放在指针右下方，空间不足时沿对应轴翻转。
+            pure function place(cursor: length, size: length, limit: length) -> length {
+                let offset = 18px;
+                let next = cursor + offset;
+                return max(0px, min(limit - size, next + size <= limit ? next : cursor - offset - size));
+            }
+            x: self.place(capture-area.mouse-x, self.width, root.width);
+            y: self.place(capture-area.mouse-y, self.height, root.height);
 
             // 独立放大镜区域
             Rectangle {
@@ -1124,7 +1047,6 @@ export component Capture inherits Window {
                     y: sample.y + parent.start;
                     width: parent.end - parent.start;
                     height: self.width;
-                    background: transparent;
                     border-width: 1px;
                     border-color: root.pixel-color.red * 0.299 + root.pixel-color.green * 0.587 + root.pixel-color.blue * 0.114 > 128 ? black : white;
                 }

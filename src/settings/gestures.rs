@@ -64,18 +64,11 @@ fn available_gestures_exclude_assigned_signs() {
     actions[0].enabled = false;
     let free = available_icons(&all, &actions, -1);
     assert_eq!(free.row_count() + actions.len(), all.row_count());
-    assert!(
-        !free
-            .iter()
-            .any(|icon| icon.name.as_str() == actions[0].sign)
-    );
+    let assigned = |icon: GestureIcon| icon.name.as_str() == actions[0].sign;
+    assert!(!free.iter().any(assigned));
     let editing = available_icons(&all, &actions, 0);
     assert_eq!(editing.row_count(), free.row_count() + 1);
-    assert!(
-        editing
-            .iter()
-            .any(|icon| icon.name.as_str() == actions[0].sign)
-    );
+    assert!(editing.iter().any(assigned));
 }
 
 fn windows() -> ModelRc<TargetApp> {
@@ -97,9 +90,62 @@ fn group_index(g: &MouseSettings, c: &Config) -> Option<usize> {
     (g.get_tab() == 2 && !c.groups.is_empty()).then(|| i.min(c.groups.len() - 1))
 }
 
-pub(super) fn refresh(ui: &Settings, c: &Config) {
+fn trigger_index(kind: i32, i: i32) -> usize {
+    ((kind - 2) * 4 + i) as usize
+}
+
+fn action_row(a: &Action) -> ActionRowData {
+    ActionRowData {
+        title: a.name.as_str().into(),
+        enabled: a.enabled,
+        detail: serde_json::to_string(&a.commands).unwrap().into(),
+        ..Default::default()
+    }
+}
+
+pub(super) fn refresh(ui: &Settings, config: &super::Config) {
     let g = ui.global::<MouseSettings>();
-    if g.get_icons().row_count() == 0 {
+    let c = &config.mouse;
+    let kind = ui.get_action_kind();
+    if kind == 1 {
+        let conflicts = ui.get_conflicts();
+        g.set_actions(model(config.hotkeys.iter().enumerate().map(|(i, a)| {
+            ActionRowData {
+                key: a.sign.as_str().into(),
+                conflict: conflicts
+                    .row_data(super::SHORTCUTS.len() + i)
+                    .unwrap_or_default(),
+                ..action_row(a)
+            }
+        })));
+        return;
+    }
+    if kind >= 2 {
+        g.set_actions(model((0..4).map(|i| {
+            let n = trigger_index(kind, i);
+            let trigger = &c.triggers[n];
+            let mut detail = String::new();
+            for (j, commands) in trigger.actions.iter().enumerate() {
+                if kind == 2 {
+                    detail.push_str(["上滚  ", "\n下滚  ", "\n中键  "][j]);
+                }
+                if commands.is_empty() {
+                    detail.push_str("未设置");
+                } else {
+                    detail.push_str(&serde_json::to_string(commands).unwrap());
+                }
+            }
+            ActionRowData {
+                sign: n as i32,
+                title: mouse::POSITIONS[n].into(),
+                enabled: trigger.enabled,
+                detail: detail.into(),
+                ..Default::default()
+            }
+        })));
+        return;
+    }
+    if kind != 0 || g.get_icons().row_count() == 0 {
         return;
     }
     g.set_prefs(GesturePrefs {
@@ -130,9 +176,7 @@ pub(super) fn refresh(ui: &Settings, c: &Config) {
             }
             g.set_actions(model(c.list(idx).iter().map(|a| ActionRowData {
                 sign: SIGNS.iter().position(|s| s.0 == a.sign).unwrap_or_default() as i32,
-                title: a.name.as_str().into(),
-                enabled: a.enabled,
-                detail: serde_json::to_string(&a.commands).unwrap().into(),
+                ..action_row(a)
             })));
         }
         3 => {
@@ -156,10 +200,11 @@ fn modify<T>(rows: &mut Vec<T>, i: i32, delta: i32) {
     }
 }
 
-fn list_mut(c: &mut Config, idx: Option<usize>) -> &mut Vec<Action> {
-    match idx {
-        Some(i) => &mut c.groups[i].actions,
-        None => &mut c.global,
+fn list_mut(c: &mut super::Config, kind: i32, group: Option<usize>) -> &mut Vec<Action> {
+    match (kind, group) {
+        (1, _) => &mut c.hotkeys,
+        (_, Some(i)) => &mut c.mouse.groups[i].actions,
+        _ => &mut c.mouse.global,
     }
 }
 
@@ -167,7 +212,7 @@ impl Manager {
     #[cfg(windows)]
     fn apply_gestures_inner(&self, c: &Config) -> Result<()> {
         let mut listener = self.listener.borrow_mut();
-        if !c.enabled {
+        if !c.enabled && !c.triggers.iter().any(|t| t.enabled) {
             listener.take();
         } else if let Some(active) = listener.as_ref() {
             active.update(c);
@@ -183,7 +228,7 @@ impl Manager {
     #[cfg(windows)]
     pub(super) fn apply_gestures(&self, c: &Config) {
         if let Err(e) = self.apply_gestures_inner(c) {
-            crate::utils::notify("启用鼠标手势失败", &e.to_string());
+            crate::utils::notify("启用鼠标监听失败", &e.to_string());
         }
     }
 
@@ -204,7 +249,7 @@ impl Manager {
             edit(c, i)
         }) {
             self.message("无法保存手势", &e.to_string());
-            refresh(&ui, &self.config.borrow().mouse);
+            refresh(&ui, &self.config.borrow());
         }
     }
 
@@ -214,10 +259,10 @@ impl Manager {
         g.on_refresh(move || {
             if let Some(ui) = m.window.borrow().upgrade() {
                 let g = ui.global::<MouseSettings>();
-                if g.get_icons().row_count() == 0 {
+                if ui.get_action_kind() == 0 && g.get_icons().row_count() == 0 {
                     g.set_icons(icons());
                 }
-                refresh(&ui, &m.config.borrow().mouse);
+                refresh(&ui, &m.config.borrow());
             }
         });
         g.on_windows(windows);
@@ -258,24 +303,17 @@ impl Manager {
         });
         let m = self.clone();
         g.on_toggle_action(move |i| {
-            m.update_mouse(|c, idx| {
-                let a = &mut list_mut(c, idx)[i as usize];
-                a.enabled = !a.enabled;
-                Ok(())
-            })
+            m.update_action(i, None);
         });
         let m = self.clone();
         g.on_modify_action(move |i, delta| {
-            m.update_mouse(|c, idx| {
-                modify(list_mut(c, idx), i, delta);
-                Ok(())
-            })
+            m.update_action(i, Some(delta));
         });
         let m = self.clone();
         let action = Dialog::default();
         g.on_edit_action(move |i| {
             if let Err(e) = m.edit_action(i, &action) {
-                m.message("打开手势动作失败", &e.to_string());
+                m.message("打开动作失败", &e.to_string());
             }
         });
         let m = self.clone();
@@ -367,11 +405,35 @@ impl Manager {
             }
             if let Some(ui) = m.window.borrow().upgrade() {
                 ui.global::<MouseSettings>().set_group(selected);
-                refresh(&ui, &m.config.borrow().mouse);
+                refresh(&ui, &m.config.borrow());
             }
             true
         });
         show_dialog(&ui, dialog, slot)
+    }
+
+    fn update_action(&self, i: i32, delta: Option<i32>) {
+        let Some(ui) = self.window.borrow().upgrade() else {
+            return;
+        };
+        let mut c = self.config.borrow().clone();
+        let kind = ui.get_action_kind();
+        if kind >= 2 {
+            let t = &mut c.mouse.triggers[trigger_index(kind, i)];
+            t.enabled = !t.enabled;
+        } else {
+            let group = group_index(&ui.global::<MouseSettings>(), &c.mouse);
+            let list = list_mut(&mut c, kind, group);
+            if let Some(delta) = delta {
+                modify(list, i, delta);
+            } else {
+                let a = &mut list[i as usize];
+                a.enabled = !a.enabled;
+            }
+        }
+        if let Err(e) = self.save(c, None) {
+            self.message("无法保存动作", &e.to_string());
+        }
     }
 
     fn edit_action(self: &Rc<Self>, index: i32, slot: &Dialog<GestureDialog>) -> Result<()> {
@@ -380,67 +442,129 @@ impl Manager {
         };
         let dialog = themed(GestureDialog::new()?);
         let g = ui.global::<MouseSettings>();
+        let kind = ui.get_action_kind();
+        dialog.set_kind(kind);
         dialog.set_operations(model(OPS.iter().map(|op| op.1.into())));
+        bind_steps(&dialog);
+        if kind >= 2 {
+            self.bind_trigger(&dialog, trigger_index(kind, index));
+            return show_dialog(&ui, dialog, slot);
+        }
         let idx = group_index(&g, &self.config.borrow().mouse);
         {
             let config = self.config.borrow();
-            let list = config.mouse.list(idx);
-            let icons = available_icons(&g.get_icons(), list, index);
-            if icons.row_count() == 0 {
-                return Err("当前列表中的手势已全部使用".into());
+            let list = if kind == 1 {
+                &config.hotkeys
+            } else {
+                config.mouse.list(idx)
+            };
+            let action = list.get(index as usize);
+            if kind == 1 {
+                self.bind_hotkey(&dialog);
+                if let Some(a) = action {
+                    dialog.set_hotkey(a.sign.as_str().into());
+                }
+            } else {
+                let icons = available_icons(&g.get_icons(), list, index);
+                if icons.row_count() == 0 {
+                    return Err("当前列表中的手势已全部使用".into());
+                }
+                if let Some(a) = action {
+                    dialog.set_choice(
+                        icons
+                            .iter()
+                            .position(|icon| icon.name.as_str() == a.sign)
+                            .unwrap_or_default() as i32,
+                    );
+                }
+                dialog.set_icons(icons);
             }
-            if let Some(a) = list.get(index as usize) {
+            if let Some(a) = action {
                 dialog.set_action_name(a.name.as_str().into());
-                dialog.set_choice(
-                    icons
-                        .iter()
-                        .position(|icon| icon.name.as_str() == a.sign)
-                        .unwrap_or_default() as i32,
-                );
                 set_steps(&dialog, &a.commands);
             } else {
                 dialog.set_steps(model(std::iter::once(step(0))));
             }
-            dialog.set_icons(icons);
         }
-        bind_steps(&dialog);
         let m = self.clone();
-        let weak = dialog.as_weak();
-        dialog.on_save(move || {
-            let Some(d) = weak.upgrade() else {
-                return false;
-            };
-            let result = m.change_mouse(|c| {
-                let list = list_mut(c, idx);
-                let action = Action {
-                    name: d.get_action_name().trim().into(),
-                    sign: d
-                        .get_icons()
+        bind_save(&dialog, move |d| {
+            let mut c = m.config.borrow().clone();
+            let list = list_mut(&mut c, kind, idx);
+            let action = Action {
+                name: d.get_action_name().trim().into(),
+                sign: if kind == 1 {
+                    d.get_hotkey().to_string()
+                } else {
+                    d.get_icons()
                         .row_data(d.get_choice() as usize)
                         .ok_or("请选择手势")?
                         .name
-                        .to_string(),
-                    commands: commands(&d)?,
-                    enabled: list
-                        .get(index as usize)
-                        .map_or_else(default_action_enabled, |old| old.enabled),
-                };
-                if index < 0 {
-                    list.push(action);
-                } else {
-                    list[index as usize] = action;
-                }
-                Ok(())
-            });
-            if let Err(e) = result {
-                d.set_problem(e.to_string().into());
-                false
+                        .to_string()
+                },
+                commands: commands(d)?,
+                enabled: list
+                    .get(index as usize)
+                    .map_or_else(default_action_enabled, |old| old.enabled),
+            };
+            let i = if index < 0 {
+                list.push(action);
+                list.len() - 1
             } else {
-                true
+                list[index as usize] = action;
+                index as usize
+            };
+            if kind == 0 {
+                c.mouse.validate()?;
+                m.save(c, None)
+            } else {
+                m.save(c, Some(super::SHORTCUTS.len() + i))
             }
         });
         show_dialog(&ui, dialog, slot)
     }
+
+    fn bind_trigger(self: &Rc<Self>, d: &GestureDialog, index: usize) {
+        let actions = self.config.borrow().mouse.triggers[index].actions.clone();
+        d.set_action_name(mouse::POSITIONS[index].into());
+        set_steps(d, &actions[0]);
+        let draft = Rc::new(RefCell::new(actions));
+        let weak = d.as_weak();
+        let rows = draft.clone();
+        d.on_select_direction(move |next| {
+            let Some(d) = weak.upgrade() else { return };
+            if next == d.get_direction() {
+                return;
+            }
+            with_commands(&d, |seq| {
+                rows.borrow_mut()[d.get_direction() as usize] = seq;
+                d.set_direction(next);
+                set_steps(&d, &rows.borrow()[next as usize]);
+            });
+        });
+        let m = self.clone();
+        bind_save(d, move |d| {
+            m.change_mouse(|c| {
+                let t = &mut c.triggers[index];
+                t.actions.clone_from(&draft.borrow());
+                t.actions[d.get_direction() as usize] = commands(d)?;
+                Ok(())
+            })
+        });
+    }
+}
+
+fn bind_save(d: &GestureDialog, save: impl Fn(&GestureDialog) -> Result<()> + 'static) {
+    let weak = d.as_weak();
+    d.on_save(move || {
+        let Some(d) = weak.upgrade() else {
+            return false;
+        };
+        if let Err(e) = save(&d) {
+            d.set_problem(e.to_string().into());
+            return false;
+        }
+        true
+    });
 }
 
 fn show_dialog<T: ComponentHandle + 'static>(ui: &Settings, d: T, slot: &Dialog<T>) -> Result<()> {
@@ -477,6 +601,15 @@ fn step(op: i32) -> Instruction {
 }
 
 fn set_steps(d: &GestureDialog, commands: &Commands) {
+    if d.get_raw_mode() {
+        let json = commands
+            .iter()
+            .map(|row| serde_json::to_string(row).unwrap())
+            .collect::<Vec<_>>()
+            .join(",\n  ");
+        d.set_raw(format!("[\n  {json}\n]").into());
+        return;
+    }
     d.set_steps(model(commands.iter().map(|row| {
         let mut s = step(OPS.iter().position(|op| op.0 == row[0]).unwrap() as i32);
         s.arg = row[1].as_str().into();
@@ -491,9 +624,12 @@ fn set_steps(d: &GestureDialog, commands: &Commands) {
 
 fn commands(d: &GestureDialog) -> Result<Commands> {
     if d.get_raw_mode() {
+        if d.get_kind() == 2 && d.get_raw().split_whitespace().collect::<String>() == "[]" {
+            return Ok(vec![]);
+        }
         return mouse::parse(&d.get_raw());
     }
-    let mut rows = d
+    let mut rows: Commands = d
         .get_steps()
         .iter()
         .map(|s| {
@@ -508,21 +644,27 @@ fn commands(d: &GestureDialog) -> Result<Commands> {
             row
         })
         .collect();
-    mouse::validate_commands(&mut rows)?;
+    if d.get_kind() != 2 || !rows.is_empty() {
+        mouse::validate_commands(&mut rows)?;
+    }
     Ok(rows)
+}
+
+fn with_commands(d: &GestureDialog, apply: impl FnOnce(Commands)) {
+    match commands(d) {
+        Ok(rows) => {
+            apply(rows);
+            d.set_problem("".into());
+        }
+        Err(e) => d.set_problem(e.to_string().into()),
+    }
 }
 
 fn bind_steps(d: &GestureDialog) {
     let weak = d.as_weak();
     d.on_validate(move || {
         if let Some(d) = weak.upgrade() {
-            d.set_problem(
-                commands(&d)
-                    .err()
-                    .map(|e| e.to_string())
-                    .unwrap_or_default()
-                    .into(),
-            );
+            with_commands(&d, drop);
         }
     });
     let weak = d.as_weak();
@@ -533,23 +675,10 @@ fn bind_steps(d: &GestureDialog) {
         if d.get_raw_mode() == raw {
             return;
         }
-        match commands(&d) {
-            Ok(rows) => {
-                if raw {
-                    let json = rows
-                        .iter()
-                        .map(|row| serde_json::to_string(row).unwrap())
-                        .collect::<Vec<_>>()
-                        .join(",\n  ");
-                    d.set_raw(format!("[\n  {json}\n]").into());
-                } else {
-                    set_steps(&d, &rows);
-                }
-                d.set_raw_mode(raw);
-                d.set_problem("".into());
-            }
-            Err(e) => d.set_problem(e.to_string().into()),
-        }
+        with_commands(&d, |rows| {
+            d.set_raw_mode(raw);
+            set_steps(&d, &rows);
+        });
     });
     let weak = d.as_weak();
     d.on_change_op(move |i, op| {
@@ -564,7 +693,7 @@ fn bind_steps(d: &GestureDialog) {
             let mut rows = d.get_steps().iter().collect::<Vec<_>>();
             if i < 0 {
                 rows.push(step(0));
-            } else if rows.len() > 1 {
+            } else if rows.len() > 1 || d.get_kind() == 2 {
                 modify(&mut rows, i, move_by);
             }
             d.set_steps(model(rows.into_iter()));

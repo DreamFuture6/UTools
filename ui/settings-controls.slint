@@ -22,7 +22,7 @@ export component ActionButton inherits Rectangle {
     in property <string> text;
     in property <bool> primary;
     in property <bool> danger;
-    callback clicked();
+    callback clicked <=> touch.clicked;
     width: 110px;
     height: 34px;
     border-radius: 7px;
@@ -42,9 +42,7 @@ export component ActionButton inherits Rectangle {
         font-weight: root.primary || root.danger ? 700 : 400;
     }
 
-    touch := ClickArea {
-        clicked => { root.clicked(); }
-    }
+    touch := ClickArea { }
 }
 
 export component SettingRow inherits Rectangle {
@@ -70,7 +68,7 @@ export component SettingRow inherits Rectangle {
                 font-weight: 600;
             }
 
-            Hint {
+            if root.hint != "": Hint {
                 text: root.hint;
             }
         }
@@ -83,9 +81,30 @@ export component SettingRow inherits Rectangle {
     }
 }
 
+export component KeyBox inherits Rectangle {
+    in property <string> value;
+    in property <bool> editing;
+    in property <bool> conflict;
+    callback edit <=> touch.clicked;
+    width: 222px;
+    height: 29px;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: root.editing ? Theme.accent : root.conflict ? Theme.danger : touch.has-hover ? Theme.accent : Theme.border;
+    background: root.editing ? Theme.button-checked : root.conflict ? Theme.danger.with-alpha(0.10) : Theme.surface;
+
+    Label {
+        text: root.value;
+        font-size: 13px;
+        font-weight: 500;
+    }
+
+    touch := ClickArea { }
+}
+
 export component Switch inherits Rectangle {
     in property <bool> checked;
-    callback toggled();
+    callback toggled <=> touch.clicked;
 
     width: 40px;
     height: 24px;
@@ -106,18 +125,16 @@ export component Switch inherits Rectangle {
         }
     }
 
-    touch := ClickArea {
-        clicked => { root.toggled(); }
-    }
+    touch := ClickArea { }
 }
 
 export component ToggleRow inherits SettingRow {
     in property <bool> checked;
-    callback toggled();
+    callback toggled(int);
 
     Switch {
         checked: root.checked;
-        toggled => { root.toggled(); }
+        toggled => { root.toggled(root.checked ? 0 : 1); }
     }
 }
 
@@ -126,15 +143,14 @@ export component NumberRow inherits SettingRow {
     in property <int> maximum;
     in property <int> step: 1;
     in property <int> value;
-    callback committed(int);
+    callback committed <=> input.committed;
 
-    ToolSpinBox {
+    input := ToolSpinBox {
         input-width: 84px;
         minimum: root.minimum;
         maximum: root.maximum;
         step-size: root.step;
         value: root.value;
         commit-on-finish: true;
-        committed(n) => { root.committed(n); }
     }
 }

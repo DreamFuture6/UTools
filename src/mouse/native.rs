@@ -55,7 +55,9 @@ impl Listener {
                     return;
                 }
                 STATE.set(Some(State {
-                    config: shared,
+                    config: shared.lock().unwrap().clone(),
+                    tray: tray.clone(),
+                    zones: Zones::default(),
                     stroke: None,
                     timer: 0,
                     cancelled: false,
@@ -63,6 +65,12 @@ impl Listener {
                 let _ = tx.send(Ok(GetCurrentThreadId()));
                 let mut overlay = None;
                 while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                    if msg.hwnd.is_null() && msg.message == WM_APP + 1 {
+                        STATE.with_borrow_mut(|s| {
+                            s.as_mut().unwrap().config = shared.lock().unwrap().clone()
+                        });
+                        continue;
+                    }
                     if msg.hwnd.is_null() && (msg.message == WM_TIMER || msg.message == WM_APP) {
                         let event = STATE.with_borrow_mut(|cell| cell.as_mut().unwrap().tick());
                         match event {
@@ -102,6 +110,9 @@ impl Listener {
         let mut stored = self.config.lock().unwrap();
         if stored.as_ref() != c {
             *stored = Arc::new(c.clone());
+            unsafe {
+                PostThreadMessageW(self.id, WM_APP + 1, 0, 0);
+            }
         }
     }
 }
@@ -213,6 +224,26 @@ struct Stroke {
     released: Option<Instant>,
 }
 
+fn monitor(pt: POINT) -> Option<RECT> {
+    monitor_rect(unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) })
+}
+
+fn monitor_rect(handle: HMONITOR) -> Option<RECT> {
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    (unsafe { GetMonitorInfoW(handle, &mut info) } != 0).then_some(info.rcMonitor)
+}
+
+fn allowed(config: &Config, target: HWND, exe: &str) -> bool {
+    if config.excluded.iter().any(|r| r.contains('|')) {
+        config.allows(exe, &title(target))
+    } else {
+        config.allows(exe, "")
+    }
+}
+
 impl Stroke {
     fn begin(pt: POINT, config: Arc<Config>) -> Option<Self> {
         unsafe {
@@ -221,22 +252,10 @@ impl Stroke {
                 return None;
             }
             let exe = program(target)?;
-            let caption = if config.excluded.iter().any(|r| r.contains('|')) {
-                title(target)
-            } else {
-                String::new()
-            };
-            if !config.allows(&exe, &caption) {
+            if !allowed(&config, target, &exe) {
                 return None;
             }
-            let mut info = MONITORINFO {
-                cbSize: size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            if GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mut info) == 0 {
-                return None;
-            }
-            let screen = info.rcMonitor;
+            let screen = monitor(pt)?;
             let foreground = GetForegroundWindow();
             if fullscreen(target, screen) || foreground != target && fullscreen(foreground, screen)
             {
@@ -308,8 +327,64 @@ impl Stroke {
     }
 }
 
+#[derive(Default)]
+struct Zones {
+    corner: Option<(i32, i32, usize)>, // 屏幕原点和角落编号
+    middle: bool,
+    wheel: Option<(usize, i32)>,
+}
+
+impl Zones {
+    // 左右上下、左上右上左下右下。角落只在进入时触发，离开后重新生效。
+    fn hit(&mut self, screen: RECT, pt: POINT, msg: u32, delta: i16) -> Option<(usize, usize)> {
+        // 角落放宽到 3×3 像素，滚轮和中键仍需贴边。
+        let size = if msg == WM_MOUSEMOVE { 3 } else { 1 };
+        let side = |p, min, max| {
+            if p < min + size {
+                Some(0)
+            } else if p >= max - size {
+                Some(1)
+            } else {
+                None
+            }
+        };
+        let x = side(pt.x, screen.left, screen.right);
+        let y = side(pt.y, screen.top, screen.bottom);
+        if msg == WM_MOUSEMOVE {
+            let corner = x
+                .zip(y)
+                .map(|(x, y)| (screen.left, screen.top, 4 + y * 2 + x));
+            if std::mem::replace(&mut self.corner, corner) == corner {
+                return None;
+            }
+            return corner.map(|(_, _, i)| (i, 0));
+        }
+        let edge = x.or_else(|| y.map(|i| i + 2))?;
+        let direction = if msg == WM_MBUTTONDOWN {
+            2
+        } else {
+            usize::from(delta < 0)
+        };
+        Some((edge, direction))
+    }
+
+    fn ticks(&mut self, edge: usize, delta: i16) -> u32 {
+        let mut n = i32::from(delta);
+        if let Some((last, rest)) = self.wheel
+            && last == edge
+            && rest.signum() == n.signum()
+        {
+            n += rest;
+        }
+        self.wheel = Some((edge, n % WHEEL_DELTA as i32));
+        n.unsigned_abs() / WHEEL_DELTA
+    }
+}
+
 struct State {
-    config: Shared,
+    config: Arc<Config>,
+    tray: slint::Weak<AppTray>,
+    zones: Zones,
     stroke: Option<Stroke>,
     timer: usize,
     cancelled: bool,
@@ -355,15 +430,65 @@ impl State {
         Event::Idle
     }
 
-    fn input(&mut self, msg: u32, pt: POINT) -> bool {
+    fn trigger(&mut self, msg: u32, pt: POINT, delta: i16) -> bool {
+        let c = &self.config;
+        let range = if msg == WM_MOUSEMOVE { 4..8 } else { 0..4 };
+        if !c.triggers[range].iter().any(|t| t.enabled) {
+            return false;
+        }
+        let Some(screen) = monitor(pt) else {
+            return false;
+        };
+        let Some((i, dir)) = self.zones.hit(screen, pt, msg, delta) else {
+            return false;
+        };
+        let trigger = &c.triggers[i];
+        if !trigger.enabled || trigger.actions[dir].is_empty() {
+            return false;
+        }
+        let target = unsafe { GetForegroundWindow() };
+        if fullscreen(target, screen)
+            || unsafe { !GetPropW(target, w!("UTools.Pin")).is_null() }
+            || !c.excluded.is_empty()
+                && program(target).is_some_and(|exe| !allowed(c, target, &exe))
+        {
+            return false;
+        }
+        let count = if msg == WM_MOUSEWHEEL {
+            self.zones.ticks(i, delta)
+        } else {
+            1
+        };
+        if count > 0 {
+            let target = target as isize;
+            let commands = trigger.actions[dir].clone();
+            let _ = self.tray.upgrade_in_event_loop(move |tray| {
+                for _ in 1..count {
+                    execute(tray.clone_strong(), target, commands.clone().into_iter());
+                }
+                execute(tray, target, commands.into_iter());
+            });
+        }
+        if msg == WM_MBUTTONDOWN {
+            self.zones.middle = true;
+        }
+        msg != WM_MOUSEMOVE
+    }
+
+    fn input(&mut self, msg: u32, pt: POINT, delta: i16) -> bool {
         match msg {
+            WM_MBUTTONUP => return std::mem::take(&mut self.zones.middle),
+            WM_MOUSEMOVE | WM_MOUSEWHEEL | WM_MBUTTONDOWN
+                if self.stroke.is_none() && !self.cancelled =>
+            {
+                return self.trigger(msg, pt, delta);
+            }
             WM_RBUTTONDOWN => {
-                if self.stroke.is_some() {
+                if !self.config.enabled || self.stroke.is_some() {
                     return false;
                 }
                 self.cancelled = false;
-                let config = self.config.lock().unwrap().clone();
-                if let Some(s) = Stroke::begin(pt, config) {
+                if let Some(s) = Stroke::begin(pt, self.config.clone()) {
                     self.timer = unsafe { SetTimer(null_mut(), 0, 16, None) };
                     if self.timer != 0 {
                         self.stroke = Some(s);
@@ -395,15 +520,23 @@ impl State {
 unsafe extern "system" fn mouse_proc(code: i32, msg: WPARAM, data: LPARAM) -> LRESULT {
     unsafe {
         if code == HC_ACTION as i32
-            && matches!(msg as u32, WM_MOUSEMOVE | WM_RBUTTONDOWN | WM_RBUTTONUP)
+            && matches!(
+                msg as u32,
+                WM_MOUSEMOVE
+                    | WM_RBUTTONDOWN
+                    | WM_RBUTTONUP
+                    | WM_MOUSEWHEEL
+                    | WM_MBUTTONDOWN
+                    | WM_MBUTTONUP
+            )
         {
             let event = &*(data as *const MSLLHOOKSTRUCT);
             if event.flags & LLMHF_INJECTED == 0
                 && STATE.with(|s| {
                     s.try_borrow_mut().ok().is_some_and(|mut state| {
-                        state
-                            .as_mut()
-                            .is_some_and(|s| s.input(msg as u32, event.pt))
+                        state.as_mut().is_some_and(|s| {
+                            s.input(msg as u32, event.pt, (event.mouseData >> 16) as i16)
+                        })
                     })
                 })
             {
@@ -645,6 +778,37 @@ fn can_manage_window(hwnd: HWND) -> bool {
     }
 }
 
+pub fn hotkey(tray: AppTray, action: Action) {
+    let hwnd = unsafe { GetForegroundWindow() };
+    let screen = monitor_rect(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) });
+    if screen.is_some_and(|screen| fullscreen(hwnd, screen)) {
+        return;
+    }
+    let target = hwnd as isize;
+    // 转发按键前等待触发键松开，避免把原组合键的 Ctrl、Alt、Shift 一并发送出去。
+    if action.commands.iter().any(|row| {
+        matches!(row[0].as_str(), "SendKeys" | "Text")
+            || row[0] == "Window" && matches!(row[1].as_str(), "Switch" | "TaskView")
+    }) {
+        let keys = super::keys(&action.sign).unwrap_or_else(|| vec![VK_CONTROL, VK_SHIFT, VK_MENU]);
+        if keys
+            .iter()
+            .any(|&k| unsafe { GetAsyncKeyState(k as i32) < 0 })
+        {
+            let weak = tray.as_weak();
+            slint::Timer::single_shot(Duration::from_millis(20), move || {
+                if let Some(tray) = weak.upgrade()
+                    && unsafe { GetForegroundWindow() } as isize == target
+                {
+                    hotkey(tray, action);
+                }
+            });
+            return;
+        }
+    }
+    execute(tray, target, action.commands.into_iter());
+}
+
 fn execute(tray: AppTray, target: isize, mut commands: std::vec::IntoIter<Vec<String>>) {
     #[allow(unused_imports)]
     use slint::ComponentHandle;
@@ -675,7 +839,7 @@ fn execute(tray: AppTray, target: isize, mut commands: std::vec::IntoIter<Vec<St
                         "Win+Tab"
                     };
                     if !send(keys, false) {
-                        notify("手势执行失败", &format!("无法发送 {keys}"));
+                        notify("指令执行失败", &format!("无法发送 {keys}"));
                         return;
                     }
                 }
@@ -714,7 +878,7 @@ fn execute(tray: AppTray, target: isize, mut commands: std::vec::IntoIter<Vec<St
                     if (GetForegroundWindow() != hwnd && SetForegroundWindow(hwnd) == 0)
                         || !send(arg, row[0] == "Text")
                     {
-                        notify("手势执行失败", "无法向起点窗口发送按键");
+                        notify("指令执行失败", "无法向目标窗口发送按键");
                         return;
                     }
                 }
@@ -777,6 +941,50 @@ mod tests {
             dirty: false,
             released: None,
         }
+    }
+
+    #[test]
+    fn edge_directions_and_corner_reentry() {
+        let screen = RECT {
+            left: -1920,
+            top: -240,
+            right: 0,
+            bottom: 840,
+        };
+        let mut zones = Zones::default();
+        for (edge, (x, y)) in [(-1920, 0), (-1, 0), (-50, -240), (-50, 839)]
+            .into_iter()
+            .enumerate()
+        {
+            let p = POINT { x, y };
+            assert_eq!(zones.hit(screen, p, WM_MOUSEWHEEL, 120), Some((edge, 0)));
+            assert_eq!(zones.hit(screen, p, WM_MOUSEWHEEL, -120), Some((edge, 1)));
+            assert_eq!(zones.hit(screen, p, WM_MBUTTONDOWN, 0), Some((edge, 2)));
+            assert_eq!(zones.hit(screen, p, WM_MOUSEMOVE, 0), None);
+        }
+        let inside = POINT { x: -6, y: -235 };
+        assert_eq!(zones.hit(screen, inside, WM_MOUSEWHEEL, 120), None);
+        for (i, (x, y)) in [(-1920, -240), (-1, -240), (-1920, 839), (-1, 839)]
+            .into_iter()
+            .enumerate()
+        {
+            let p = POINT { x, y };
+            let near = POINT {
+                x: x + if i % 2 == 0 { 2 } else { -2 },
+                y: y + if i < 2 { 2 } else { -2 },
+            };
+            assert_eq!(zones.hit(screen, near, WM_MOUSEWHEEL, 120), None);
+            let mut moved = |p| zones.hit(screen, p, WM_MOUSEMOVE, 0);
+            assert_eq!(moved(near), Some((i + 4, 0)));
+            assert_eq!(moved(p), None);
+            assert_eq!(moved(near), None);
+            assert_eq!(moved(inside), None);
+            assert_eq!(moved(p), Some((i + 4, 0)));
+        }
+        assert_eq!(zones.ticks(0, 60), 0);
+        assert_eq!(zones.ticks(1, 60), 0);
+        assert_eq!(zones.ticks(1, 60), 1);
+        assert_eq!(zones.ticks(1, -240), 2);
     }
 
     #[test]
@@ -887,7 +1095,9 @@ mod tests {
         let state = || {
             let s = stroke();
             State {
-                config: Arc::new(Mutex::new(s.config.clone())),
+                config: s.config.clone(),
+                tray: Default::default(),
+                zones: Default::default(),
                 stroke: Some(s),
                 timer: 0,
                 cancelled: false,
@@ -900,7 +1110,7 @@ mod tests {
         assert!(matches!(click.tick(), Event::Click(true)));
 
         let mut drag = state();
-        drag.input(WM_MOUSEMOVE, POINT { x: 100, y: 20 });
+        drag.input(WM_MOUSEMOVE, POINT { x: 100, y: 20 }, 0);
         assert!(matches!(drag.tick(), Event::Draw(_)));
         let s = drag.stroke.as_mut().unwrap();
         let timeout = Duration::from_millis(s.config.timeout as u64);
@@ -909,10 +1119,10 @@ mod tests {
         assert!(matches!(drag.tick(),Event::End(Some((_,a))) if a.sign=="UP"));
 
         let mut paused = state();
-        paused.input(WM_MOUSEMOVE, POINT { x: 125, y: 100 });
+        paused.input(WM_MOUSEMOVE, POINT { x: 125, y: 100 }, 0);
         paused.stroke.as_mut().unwrap().last -= timeout;
         assert!(matches!(paused.tick(), Event::End(None)));
-        assert!(paused.input(WM_RBUTTONUP, POINT { x: 125, y: 100 }));
+        assert!(paused.input(WM_RBUTTONUP, POINT { x: 125, y: 100 }, 0));
         assert!(matches!(paused.tick(), Event::Idle));
     }
 }

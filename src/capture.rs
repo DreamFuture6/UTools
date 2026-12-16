@@ -11,6 +11,10 @@ use std::{
 
 use xcap::{Monitor, image::RgbaImage};
 
+mod qr;
+#[cfg(windows)]
+mod snap;
+
 struct Screen {
     ui: Capture,
     frame: Rc<RefCell<Option<RgbaImage>>>,
@@ -109,6 +113,11 @@ impl Session {
             return Err("未找到显示器".into());
         }
         let primary = self.screens.borrow()[0].clone();
+        #[cfg(windows)]
+        let picker = match primary.ui.get_snap_mode() {
+            mode @ 0..=1 if !quick => Some(snap::Picker::new(mode == 0)),
+            _ => None,
+        };
         // 复用原窗口，其余屏幕只在本次框选期间创建窗口。
         for (i, monitor) in monitors.iter().enumerate() {
             let screen = if i == 0 {
@@ -119,6 +128,7 @@ impl Session {
                 ui.set_font_list(primary.ui.get_font_list());
                 ui.set_show_guides(primary.ui.get_show_guides());
                 ui.set_show_magnifier(primary.ui.get_show_magnifier());
+                ui.set_snap_mode(primary.ui.get_snap_mode());
                 ui.set_shortcuts(primary.ui.get_shortcuts());
                 ui.set_scroll_level(primary.ui.get_scroll_level());
                 let screen = Screen::new(ui, self);
@@ -136,6 +146,9 @@ impl Session {
                     x: monitor.x()?,
                     y: monitor.y()?,
                 };
+                if let Some(picker) = &picker {
+                    picker.bind(overlay, pt.x, pt.y, monitor.width()?, monitor.height()?);
+                }
                 let mut info = MONITORINFO {
                     cbSize: size_of::<MONITORINFO>() as u32,
                     ..Default::default()
@@ -198,6 +211,8 @@ impl Session {
             if keep.is_some_and(|k| Rc::ptr_eq(k, s)) {
                 return true;
             }
+            #[cfg(windows)]
+            s.ui.on_probe(|_, _| {});
             if s.ui.window().is_visible() {
                 let _ = s.ui.hide();
             }
@@ -371,10 +386,11 @@ impl Screen {
                     match action {
                         2 => notify("保存截图失败", &e.to_string()),
                         5 => notify("打开文字识别失败", &e.to_string()),
+                        6 => notify("二维码识别失败", &e.to_string()),
                         _ => debug_log!("操作失败：{e}"),
                     }
                     // 保存或贴图失败时保留原选区和标注。
-                    if action != 1 {
+                    if !matches!(action, 1 | 6) {
                         if !self.ui.window().is_visible() {
                             let _ = self.ui.show();
                         }
@@ -425,6 +441,7 @@ impl Screen {
                 cut,
                 session.clipboard.clone(),
             )?,
+            6 => qr::copy(cut)?,
             _ => {}
         }
         Ok(true)

@@ -703,15 +703,22 @@ fn undo_and_reset_annotations() -> Result<()> {
     show_frame(&ui, &original);
     ui.show()?;
     ui.window().set_size(slint::PhysicalSize::new(320, 240));
-    let button = platform::PointerEventButton::Left;
-    ui.window().dispatch_event(WindowEvent::PointerPressed {
-        position: slint::LogicalPosition::new(300., 220.),
-        button,
-    });
-    ui.window().dispatch_event(WindowEvent::PointerReleased {
-        position: slint::LogicalPosition::new(20., 20.),
-        button,
-    });
+    let drag = |x, y, end_x, end_y| {
+        let button = platform::PointerEventButton::Left;
+        ui.window().dispatch_event(WindowEvent::PointerPressed {
+            position: slint::LogicalPosition::new(x, y),
+            button,
+        });
+        ui.window().dispatch_event(WindowEvent::PointerReleased {
+            position: slint::LogicalPosition::new(end_x, end_y),
+            button,
+        });
+        capture_bounds(&ui, original.dimensions())
+    };
+    // 反向框选、拖动下边框、从右下角缩放，松开时即使没有移动事件也应更新。
+    assert_eq!(drag(285., 200., 5., 5.), [5, 5, 285, 200]);
+    assert_eq!(drag(55., 200., 70., 215.), [20, 20, 300, 215]);
+    assert_eq!(drag(300., 215., 300., 220.), [20, 20, 300, 220]);
 
     ui.set_active_tool(6);
     ui.invoke_draw_event(0, 0.5, 0.5);

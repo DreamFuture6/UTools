@@ -1,6 +1,7 @@
 import { ScrollView } from "std-widgets.slint";
 import {
     SettingCombo,
+    KeyBox,
     Label,
     Hint,
     ActionButton,
@@ -9,7 +10,7 @@ import {
     NumberRow,
     SettingRow,
 } from "settings-controls.slint";
-import { MousePanel } from "mouse.slint";
+import { MousePanel, MouseSettings, Tabs, ActionList } from "mouse.slint";
 export {
     MouseSettings,
     GestureIcon,
@@ -107,7 +108,7 @@ export { RecordOverlay, RecordToolbar } from "record.slint";
 component AppearanceCard inherits Rectangle {
     in property <int> mode;
     in property <string> text;
-    callback selected();
+    callback selected <=> touch.clicked;
     height: 116px;
     horizontal-stretch: 1;
     preferred-width: 160px;
@@ -169,9 +170,7 @@ component AppearanceCard inherits Rectangle {
         }
     }
 
-    touch := ClickArea {
-        clicked => { root.selected(); }
-    }
+    touch := ClickArea { }
 }
 
 component ShortcutRow inherits HorizontalLayout {
@@ -179,7 +178,7 @@ component ShortcutRow inherits HorizontalLayout {
     in property <string> value;
     in property <bool> editing;
     in property <bool> conflict;
-    callback edit();
+    callback edit <=> key.edit;
     height: 40px;
     cross-axis-alignment: center;
     spacing: 10px;
@@ -189,28 +188,15 @@ component ShortcutRow inherits HorizontalLayout {
         horizontal-stretch: 1;
     }
 
-    Hint {
-        text: root.conflict && !root.editing ? "已被占用" : "";
+    if root.conflict && !root.editing: Hint {
+        text: "已被占用";
         color: Theme.danger;
     }
 
-    Rectangle {
-        width: 222px;
-        height: 29px;
-        border-radius: 6px;
-        border-width: 1px;
-        border-color: root.editing ? Theme.accent : root.conflict ? Theme.danger : touch.has-hover ? Theme.accent : Theme.border;
-        background: root.editing ? Theme.button-checked : root.conflict ? Theme.danger.with-alpha(0.10) : Theme.surface;
-
-        Label {
-            text: root.value;
-            font-size: 13px;
-            font-weight: 500;
-        }
-
-        touch := ClickArea {
-            clicked => { root.edit(); }
-        }
+    key := KeyBox {
+        value: root.value;
+        conflict: root.conflict;
+        editing: root.editing;
     }
 }
 
@@ -220,13 +206,15 @@ export component Settings inherits Window {
     preferred-width: 768px;
     preferred-height: 584px;
     min-width: 690px;
-    min-height: 423px;
+    min-height: 470px;
     max-width: 960px;
     max-height: 800px;
     background: Theme.background;
     in property <bool> autostart;
     in property <bool> guides;
     in property <bool> magnifier;
+    in property <bool> snap-supported;
+    in property <int> snap: 1;
     in property <int> scroll-level;
     in property <bool> ocr-unload;
     in property <int> model-progress: -1;
@@ -249,14 +237,20 @@ export component Settings inherits Window {
     callback transfer(bool);
 
     property <int> page: 0;
-    property <[string]> pages: [
-        "通用",
-        "截图",
-        "快捷键",
-        "全局鼠标",
-        "性能",
-        "导出 / 导入",
-        "关于"
+    property <int> key-tab;
+    property <int> other-tab;
+    out property <int> action-kind: root.page == 3 ? 0 : root.page == 2 && root.key-tab == 1 ? 1 :
+        root.page == 4 ? 2 + root.other-tab : -1;
+    changed action-kind => { if root.action-kind > 0 { MouseSettings.refresh(); } }
+    property <[{name: string, icon: string}]> pages: [
+        { name: "通用", icon: "M3 6H8 M14 6H21 M3 17H13 M19 17H21 M8 3H14V9H8Z M13 14H19V20H13Z" },
+        { name: "截图", icon: "M3 9V4H9 M15 4H21V9 M21 15V20H15 M9 20H3V15 M8 12H16 M12 8V16" },
+        { name: "快捷键", icon: "M2 5H22V19H2Z M6 9H7 M11 9H12 M16 9H17 M6 12H7 M11 12H12 M16 12H17 M8 15H16" },
+        { name: "全局鼠标", icon: "M5 10A7 7 0 0 1 19 10V14A7 7 0 0 1 5 14Z M12 3V11 M5 11H19 M15 7H16" },
+        { name: "其它功能", icon: "M3 4H21V17H3Z M8 21H16 M12 17V21 M7 8H11 M7 8V12 M17 13H13 M17 13V9" },
+        { name: "性能", icon: "M4 19A10 10 0 1 1 20 19Z M12 15L17 9 M6 13H7 M12 7V8 M8 9L9 10" },
+        { name: "导出 / 导入", icon: "M7 20V4 M2 9L7 4L12 9 M17 4V20 M12 15L17 20L22 15" },
+        { name: "关于", icon: "M22 12A10 10 0 1 1 2 12A10 10 0 1 1 22 12 M12 11V17 M12 7V7.5" }
     ];
     changed page => { scroll.content-y = 0px; }
     property <[string]> actions: [
@@ -282,7 +276,8 @@ export component Settings inherits Window {
     HorizontalLayout {
         Rectangle {
             width: 178px;
-            background: Theme.toolbar-background;
+            // 切页时让侧栏整体重绘，避免软件渲染器在重叠的重绘区域重复混合图标。
+            background: root.page >= 0 ? Theme.toolbar-background : transparent;
 
             VerticalLayout {
                 padding: 14px;
@@ -307,7 +302,7 @@ export component Settings inherits Window {
                     }
                 }
 
-                for name[i] in root.pages: Rectangle {
+                for item[i] in root.pages: Rectangle {
                     height: 42px;
                     border-radius: 8px;
                     background: root.page == i ? Theme.accent.with-alpha(0.13) : nav.has-hover ? Theme.button-hover : transparent;
@@ -317,17 +312,20 @@ export component Settings inherits Window {
                         spacing: 12px;
                         cross-axis-alignment: center;
 
-                        Image {
+                        Path {
                             width: 18px;
                             height: 18px;
-                            source: @image-url("../assets/settings-icons.svg");
-                            source-clip-y: i * 24;
-                            source-clip-height: 24;
-                            colorize: root.page == i ? Theme.accent : Theme.muted;
+                            viewbox-width: 24;
+                            viewbox-height: 24;
+                            commands: item.icon;
+                            stroke-width: 1.4px;
+                            stroke-line-cap: round;
+                            stroke-line-join: round;
+                            stroke: root.page == i ? Theme.accent : Theme.muted;
                         }
 
                         Label {
-                            text: name;
+                            text: item.name;
                             font-weight: i == root.page ? 600 : 400;
                         }
                     }
@@ -356,7 +354,7 @@ export component Settings inherits Window {
                 spacing: 12px;
 
                 Label {
-                    text: root.pages[root.page];
+                    text: root.pages[root.page].name;
                     font-size: 24px;
                     height: 34px;
                     font-weight: 700;
@@ -418,7 +416,7 @@ export component Settings inherits Window {
                         title: "开机自启";
                         hint: "登录系统时自动启动到托盘";
                         checked: root.autostart;
-                        toggled => { root.set-option(2, root.autostart ? 0 : 1); }
+                        toggled(n) => { root.set-option(2, n); }
                     }
                 }
                 if root.page == 1: VerticalLayout {
@@ -429,14 +427,14 @@ export component Settings inherits Window {
                         title: "鼠标辅助线";
                         hint: "框选时显示穿过指针的水平线和垂直线";
                         checked: root.guides;
-                        toggled => { root.set-option(3, root.guides ? 0 : 1); }
+                        toggled(n) => { root.set-option(3, n); }
                     }
 
                     ToggleRow {
                         title: "像素放大镜";
                         hint: "显示指针附近的像素和当前位置的颜色值";
                         checked: root.magnifier;
-                        toggled => { root.set-option(4, root.magnifier ? 0 : 1); }
+                        toggled(n) => { root.set-option(4, n); }
                     }
 
                     NumberRow {
@@ -448,8 +446,28 @@ export component Settings inherits Window {
                         value: root.pin-history;
                         committed(n) => { root.set-option(7, n); }
                     }
+
+                    if root.snap-supported: SettingRow {
+                        title: "智能吸附";
+                        hint: "单击选中元素或窗口，拖动可自由框选";
+
+                        SettingCombo {
+                            width: 84px;
+                            model: ["元素", "窗口", "关闭"];
+                            current-index: root.snap;
+                            selected(_) => { root.set-option(9, self.current-index); }
+                        }
+                    }
                 }
-                if root.page == 2: VerticalLayout {
+                if root.page == 2 || root.page == 4: Tabs {
+                    items: root.page == 2 ? ["软件快捷键", "全局热键"] : ["边缘滚动", "触发角"];
+                    current: root.page == 2 ? root.key-tab : root.other-tab;
+                    selected(i) => {
+                        if root.page == 2 { root.key-tab = i; }
+                        else { root.other-tab = i; }
+                    }
+                }
+                if root.page == 2 && root.key-tab == 0: VerticalLayout {
                     Hint {
                         text: "点击按键框输入快捷键，支持 Ctrl、Shift、Alt 组合，按 Esc 或点击其他位置取消。";
                         height: 20px;
@@ -494,13 +512,23 @@ export component Settings inherits Window {
                     }
                 }
                 if root.page == 3: MousePanel { }
-                if root.page == 4: VerticalLayout {
+                if root.action-kind == 1: ActionList {
+                    kind: 1;
+                    hint: "自定义全局快捷键，在非全屏状态下生效";
+                    empty-hint: "尚未添加全局热键";
+                    add-label: "添加热键";
+                }
+                if root.action-kind >= 2: ActionList {
+                    kind: root.action-kind;
+                    hint: root.other-tab == 0 ? "鼠标在屏幕边缘滚动或按下中键时执行" : "鼠标移入屏幕角落时执行";
+                }
+                if root.page == 5: VerticalLayout {
                     alignment: start;
                     spacing: 12px;
 
                     SettingRow {
                         title: "长截图性能";
-                        hint: "档位越高，采集越频繁，正确率越高";
+                        hint: "档位越高，准确率越高，但计算时间越长";
 
                         SettingCombo {
                             width: 84px;
@@ -514,12 +542,12 @@ export component Settings inherits Window {
                         title: "OCR 模型自动卸载";
                         hint: "每次识别后释放模型内存，关闭后可加快下次识别";
                         checked: root.ocr-unload;
-                        toggled => { root.set-option(5, root.ocr-unload ? 0 : 1); }
+                        toggled(n) => { root.set-option(5, n); }
                     }
 
                     NumberRow {
                         title: "OCR 推理线程数";
-                        hint: "减少线程可降低 CPU 占用，识别可能变慢（重启后生效）";
+                        hint: "模型推理所用 CPU 线程数量，影响识别速度（重启后生效）";
                         minimum: 1;
                         maximum: 6;
                         value: root.ocr-threads;
@@ -552,12 +580,12 @@ export component Settings inherits Window {
                         }
                     }
                 }
-                if root.page == 5: VerticalLayout {
+                if root.page == 6: VerticalLayout {
                     alignment: start;
                     spacing: 12px;
                     for name[i] in ["导出配置", "导入配置"]: SettingRow {
                         title: name;
-                        hint: i == 0 ? "将偏好设置和快捷键备份为 JSON 文件" : "从 JSON 文件恢复配置，替换当前设置";
+                        hint: i == 0 ? "导出包含应用当前配置的文件" : "从文件恢复应用配置，替换当前设置";
 
                         ActionButton {
                             text: i == 0 ? "导出…" : "导入…";
@@ -568,7 +596,7 @@ export component Settings inherits Window {
                         text: "配置保存在程序所在目录的 settings.json 中";
                     }
                 }
-                if root.page == 6: VerticalLayout {
+                if root.page == 7: VerticalLayout {
                     alignment: center;
                     spacing: 12px;
 
@@ -586,7 +614,7 @@ export component Settings inherits Window {
                     }
 
                     Label {
-                        text: "截图 · 标注 · 贴图 · 长截图 · 录屏";
+                        text: "截图 · 贴图 · 长截图 · 录屏 · 全局鼠标";
                         horizontal-alignment: center;
                     }
 

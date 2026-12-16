@@ -60,29 +60,53 @@ fn label(key: HotKey) -> String {
 }
 
 // 统一导入和手动输入的写法，避免 Ctrl+S 和 control+KeyS 被当成两个键。
-pub fn validate(keys: &mut Shortcuts) -> Result<()> {
-    for i in 0..keys.len() {
-        if matches!(i, PIN | FORMAT) && keys[i] == SHORTCUTS[i] {
-            continue;
-        }
-        if i == SLOW
-            && matches!(keys[i].as_str(), "Ctrl" | "Shift" | "Alt")
-            && !keys[..i].contains(&keys[i])
-        {
-            continue;
-        }
-        let key = keys[i]
-            .parse::<HotKey>()
-            .map_err(|_| format!("无效的快捷键「{}」", keys[i]))?;
-        if key.mods.contains(Modifiers::SUPER) {
-            return Err("组合键仅支持 Ctrl、Shift 和 Alt".into());
-        }
-        keys[i] = label(key);
-        if keys[..i].contains(&keys[i]) {
-            return Err(format!("快捷键「{}」已用于其他操作，请换一个组合。", keys[i]).into());
-        }
+fn normalize(name: &str) -> Result<String> {
+    let key = name
+        .parse::<HotKey>()
+        .map_err(|_| format!("无效的快捷键「{name}」"))?;
+    if key.mods.contains(Modifiers::SUPER) {
+        return Err("组合键仅支持 Ctrl、Shift 和 Alt".into());
     }
-    Ok(())
+    Ok(label(key))
+}
+
+impl super::Config {
+    pub(super) fn validate_keys(&mut self) -> Result<()> {
+        let mut used =
+            std::collections::HashSet::with_capacity(SHORTCUTS.len() + self.hotkeys.len());
+        let duplicate = |key: &str| format!("快捷键「{key}」已用于其他操作，请换一个组合。");
+        for (i, key) in self.shortcuts.iter_mut().enumerate() {
+            let special = matches!(i, PIN | FORMAT) && *key == SHORTCUTS[i]
+                || i == SLOW
+                    && matches!(key.as_str(), "Ctrl" | "Shift" | "Alt")
+                    && !used.contains(key.as_str());
+            if !special {
+                *key = normalize(key)?;
+            }
+            if !used.insert(key.as_str()) && !special {
+                return Err(duplicate(key).into());
+            }
+        }
+        for a in &mut self.hotkeys {
+            if a.name.trim().is_empty() {
+                return Err("请填写热键名称".into());
+            }
+            if a.sign.is_empty() {
+                return Err("请先录入热键".into());
+            }
+            a.sign = normalize(&a.sign)?;
+            if !used.insert(a.sign.as_str()) {
+                return Err(duplicate(&a.sign).into());
+            }
+            crate::mouse::validate_commands(&mut a.commands)?;
+            if a.commands.iter().any(|row| {
+                row[0] == "SendKeys" && normalize(&row[1]).is_ok_and(|key| key == a.sign)
+            }) {
+                return Err("热键不能发送自身的组合键".into());
+            }
+        }
+        Ok(())
+    }
 }
 
 pub fn input(code: PhysicalKey, state: ModifiersState) -> Result<Option<String>> {
@@ -105,41 +129,47 @@ pub fn input(code: PhysicalKey, state: ModifiersState) -> Result<Option<String>>
 
 pub struct Bindings {
     manager: GlobalHotKeyManager,
-    registered: [Option<HotKey>; GLOBAL],
-    held: [bool; GLOBAL],
-    pub conflicts: [bool; SHORTCUTS.len()],
+    registered: Vec<(HotKey, usize, bool)>,
+    pub conflicts: Vec<bool>,
 }
 
 impl Bindings {
     pub fn new() -> Result<Self> {
         Ok(Self {
             manager: GlobalHotKeyManager::new()?,
-            registered: [None; GLOBAL],
-            held: [false; GLOBAL],
-            conflicts: [false; SHORTCUTS.len()],
+            registered: vec![],
+            conflicts: vec![],
         })
     }
 
     pub fn suspend(&mut self) {
-        for slot in &mut self.registered {
-            if let Some(key) = slot.take() {
-                let _ = self.manager.unregister(key);
-            }
+        for (key, _, _) in self.registered.drain(..) {
+            let _ = self.manager.unregister(key);
         }
-        self.held.fill(false);
     }
 
-    pub fn register(&mut self, keys: &Shortcuts, check_local: bool) {
+    pub(super) fn register(&mut self, c: &super::Config, check_local: bool) {
         self.suspend();
+        self.conflicts
+            .resize(SHORTCUTS.len() + c.hotkeys.len(), false);
         self.conflicts.fill(false);
-        let count = if check_local { keys.len() } else { GLOBAL };
-        for (i, name) in keys[..count].iter().enumerate() {
+        let names = c.shortcuts.iter().map(Some).chain(
+            c.hotkeys
+                .iter()
+                .map(|a| (cfg!(windows) && a.enabled).then_some(&a.sign)),
+        );
+        for (i, name) in names.enumerate() {
+            let local = (GLOBAL..SHORTCUTS.len()).contains(&i);
+            if local && !check_local {
+                continue;
+            }
+            let Some(name) = name else { continue };
             let Ok(key) = name.parse::<HotKey>() else {
                 continue;
             };
             // 局部快捷键只探测占用情况，不能拦截其他应用的按键。
             match self.manager.register(key) {
-                Ok(()) if i < GLOBAL => self.registered[i] = Some(key),
+                Ok(()) if !local => self.registered.push((key, i, false)),
                 Ok(()) => {
                     let _ = self.manager.unregister(key);
                 }
@@ -149,12 +179,12 @@ impl Bindings {
     }
 
     pub fn pressed(&mut self, id: u32, down: bool) -> Option<usize> {
-        let i = self
+        let (_, i, held) = self
             .registered
-            .iter()
-            .position(|k| k.is_some_and(|k| k.id() == id))?;
-        let held = std::mem::replace(&mut self.held[i], down);
-        (down && !held).then_some(i)
+            .iter_mut()
+            .find(|(key, _, _)| key.id() == id)?;
+        let held = std::mem::replace(held, down);
+        (down && !held).then_some(*i)
     }
 }
 

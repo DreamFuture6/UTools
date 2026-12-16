@@ -3,6 +3,7 @@ import { Theme } from "theme.slint";
 import { ToolButton } from "controls.slint";
 import {
     SettingCombo,
+    KeyBox,
     Label,
     Hint,
     ClickArea,
@@ -31,6 +32,8 @@ export struct GesturePrefs {
 
 export struct ActionRowData {
     sign: int,
+    key: string,
+    conflict: bool,
     title: string,
     detail: string,
     enabled: bool,
@@ -66,8 +69,6 @@ component Symbol inherits Rectangle {
     in property <GestureIcon> icon;
 
     line := Path {
-        width: parent.width;
-        height: parent.height;
         viewbox-width: 100;
         viewbox-height: 100;
         fit: fill;
@@ -90,7 +91,7 @@ component Symbol inherits Rectangle {
     }
 }
 
-component Tabs inherits Rectangle {
+export component Tabs inherits Rectangle {
     in property <[string]> items;
     in property <int> current;
     callback selected(int);
@@ -124,7 +125,7 @@ component Tabs inherits Rectangle {
 
 component Link inherits Rectangle {
     in property <string> text;
-    callback clicked();
+    callback clicked <=> tap.clicked;
     width: max(28px, title.preferred-width + 12px);
     height: 30px;
     border-radius: 5px;
@@ -138,9 +139,7 @@ component Link inherits Rectangle {
         color: Theme.accent;
     }
 
-    tap := ClickArea {
-        clicked => { root.clicked(); }
-    }
+    tap := ClickArea { }
 }
 
 component MoveButtons inherits HorizontalLayout {
@@ -233,7 +232,7 @@ component AppPicker inherits Rectangle {
                                 overflow: elide;
                             }
 
-                            Hint {
+                            if app.caption != "": Hint {
                                 text: app.caption;
                                 overflow: elide;
                             }
@@ -260,7 +259,14 @@ component AppPicker inherits Rectangle {
     }
 }
 
-component ActionList inherits VerticalLayout {
+export component ActionList inherits VerticalLayout {
+    // 手势、热键、边缘、角落共用列表和指令编辑器。
+    in property <int> kind;
+    in property <string> hint;
+    in property <string> empty-hint;
+    in property <string> add-label;
+    in property <bool> can-reset;
+    alignment: start;
     spacing: 7px;
 
     HorizontalLayout {
@@ -268,30 +274,30 @@ component ActionList inherits VerticalLayout {
         spacing: 8px;
 
         Hint {
-            text: MouseSettings.tab == 1 ? "分组未匹配时使用" : "分组特定动作";
+            text: root.hint;
         }
 
         Rectangle { }
 
-        if MouseSettings.tab == 1: ActionButton {
+        if root.can-reset: ActionButton {
             text: "恢复默认值";
             clicked => { MouseSettings.reset-actions(); }
         }
 
-        ActionButton {
-            text: "添加动作";
+        if root.add-label != "": ActionButton {
+            text: root.add-label;
             primary: true;
             clicked => { MouseSettings.edit-action(-1); }
         }
     }
 
-    if MouseSettings.actions.length == 0: Hint {
+    if MouseSettings.actions.length == 0 && root.empty-hint != "": Hint {
         height: 64px;
-        text: "尚未添加动作";
+        text: root.empty-hint;
         horizontal-alignment: center;
     }
     for item[i] in MouseSettings.actions: Card {
-        height: 64px;
+        height: root.kind == 2 ? 90px : 64px;
 
         HorizontalLayout {
             padding-left: 12px;
@@ -299,30 +305,49 @@ component ActionList inherits VerticalLayout {
             spacing: 7px;
             cross-axis-alignment: center;
 
-            Symbol {
+            if root.kind == 0: Symbol {
                 width: 36px;
                 height: 36px;
                 icon: MouseSettings.icons[item.sign];
             }
+            if root.kind >= 2: Rectangle {
+                width: 36px;
+                height: 28px;
+                border-width: 1px;
+                border-radius: 4px;
+                border-color: Theme.icon-disabled;
+
+                Path {
+                    viewbox-width: 36;
+                    viewbox-height: 28;
+                    stroke: Theme.accent;
+                    stroke-width: 3px;
+                    stroke-line-cap: round;
+                    stroke-line-join: round;
+                    commands: ["M1 5V23", "M35 5V23", "M6 1H30", "M6 27H30",
+                        "M1 11V1H11", "M25 1H35V11", "M1 17V27H11", "M25 27H35V17"][item.sign];
+                }
+            }
 
             VerticalLayout {
                 alignment: center;
-                padding-left: 10px;
+                padding-left: root.kind == 1 ? 0px : 10px;
                 spacing: 3px;
 
                 Label {
-                    text: item.title;
+                    text: root.kind == 1 ? item.key + (item.conflict ? "（已被占用）" : "") + "   " + item.title : item.title;
+                    color: item.conflict ? Theme.danger : Theme.foreground;
                     font-weight: 600;
                     overflow: elide;
                 }
 
-                Hint {
+                if item.detail != "": Hint {
                     text: item.detail;
                     overflow: elide;
                 }
             }
 
-            MoveButtons {
+            if root.kind < 2: MoveButtons {
                 index: i;
                 count: MouseSettings.actions.length;
                 moved(delta) => { MouseSettings.modify-action(i, delta); }
@@ -332,7 +357,7 @@ component ActionList inherits VerticalLayout {
                 clicked => { MouseSettings.edit-action(i); }
             }
 
-            DeleteButton {
+            if root.kind < 2: DeleteButton {
                 clicked => { MouseSettings.modify-action(i, 0); }
             }
 
@@ -371,14 +396,14 @@ export component MousePanel inherits VerticalLayout {
             title: "启用鼠标手势";
             hint: "按住右键划动，松开执行，全屏时自动停用";
             checked: MouseSettings.prefs.enabled;
-            toggled => { MouseSettings.option(0, self.checked ? 0 : 1); }
+            toggled(n) => { MouseSettings.option(0, n); }
         }
 
         ToggleRow {
             title: "显示轨迹箭头";
             hint: "用圆点标记起点，用箭头标记方向";
             checked: MouseSettings.prefs.arrow;
-            toggled => { MouseSettings.option(1, self.checked ? 0 : 1); }
+            toggled(n) => { MouseSettings.option(1, n); }
         }
 
         for item[i] in [
@@ -475,7 +500,12 @@ export component MousePanel inherits VerticalLayout {
             wrap: word-wrap;
         }
     }
-    if MouseSettings.tab == 1 || (MouseSettings.tab == 2 && MouseSettings.groups.length > 0): ActionList { }
+    if MouseSettings.tab == 1 || (MouseSettings.tab == 2 && MouseSettings.groups.length > 0): ActionList {
+        hint: MouseSettings.tab == 1 ? "分组未匹配时使用" : "分组特定动作";
+        empty-hint: "尚未添加动作";
+        add-label: "添加动作";
+        can-reset: MouseSettings.tab == 1;
+    }
     if MouseSettings.tab == 3: VerticalLayout {
         spacing: 10px;
 
@@ -500,10 +530,10 @@ export component MousePanel inherits VerticalLayout {
 
             exclude := LineEdit {
                 placeholder-text: "程序.exe 或 程序.exe|标题关键词";
-                accepted(_) => { MouseSettings.exclude(self.text); self.text = ""; }
+                accepted(_) => { add-exclusion.clicked(); }
             }
 
-            ActionButton {
+            add-exclusion := ActionButton {
                 text: "添加排除";
                 clicked => { MouseSettings.exclude(exclude.text); exclude.text = ""; }
             }
@@ -661,12 +691,49 @@ component FieldLabel inherits Label {
     height: 24px;
 }
 
-export component GestureDialog inherits Window {
-    title: "手势动作";
+component EditorDialog inherits Window {
     icon: @image-url("../assets/icon.png");
+    background: Theme.background;
+    callback submit() -> bool;
+
+    FocusScope {
+        focus-on-tab-navigation: false;
+    }
+
+    VerticalLayout {
+        padding: 22px;
+        spacing: 10px;
+        @children
+
+        HorizontalLayout {
+            alignment: end;
+            spacing: 10px;
+
+            ActionButton {
+                text: "取消";
+                clicked => { root.close(); }
+            }
+
+            ActionButton {
+                text: "保存";
+                primary: true;
+                clicked => { if root.submit() { root.close(); } }
+            }
+        }
+    }
+}
+
+export component GestureDialog inherits EditorDialog {
+    callback save <=> root.submit;
+    in property <int> kind;
+    in-out property <string> hotkey;
+    in property <string> pending;
+    in property <int> direction;
+    callback record();
+    callback select-direction(int);
+    title: root.kind == 0 ? "手势动作" : root.kind == 1 ? "全局热键" : root.action-name;
     width: 578px;
     height: 466px;
-    background: Theme.background;
     in property <[GestureIcon]> icons;
     in property <[string]> operations;
     in-out property <int> choice;
@@ -679,252 +746,217 @@ export component GestureDialog inherits Window {
     callback validate();
     callback modify(int, int);
     callback change-op(int, int);
-    callback save() -> bool;
 
-    FocusScope {
-        focus-on-tab-navigation: false;
+    HorizontalLayout {
+        spacing: 12px;
+        cross-axis-alignment: center;
+
+        if root.kind < 2: FieldLabel {
+            text: root.kind == 0 ? "手势" : "热键";
+        }
+
+        if root.kind == 0: GestureSelect {
+            width: 198px;
+            icons: root.icons;
+            choice <=> root.choice;
+        }
+
+        if root.kind == 1: KeyBox {
+            width: 198px;
+            height: 44px;
+            editing: root.pending != "";
+            value: self.editing ? root.pending : root.hotkey == "" ? "点击录入热键" : root.hotkey;
+            edit => { root.record(); }
+        }
+        if root.kind < 2: FieldLabel {
+            text: "名称";
+        }
+
+        if root.kind < 2: LineEdit {
+            height: 44px;
+            text <=> root.action-name;
+            placeholder-text: "动作名称";
+        }
+        if root.kind >= 2: Label {
+            text: root.action-name;
+            font-weight: 600;
+            font-size: 16px;
+        }
+        if root.kind == 2: Tabs {
+            items: ["向上滚动", "向下滚动", "按下中键"];
+            width: 330px;
+            selected(i) => { root.select-direction(i); }
+            current: root.direction;
+        }
     }
 
-    VerticalLayout {
-        padding: 22px;
-        spacing: 10px;
+    HorizontalLayout {
+        cross-axis-alignment: center;
 
-        HorizontalLayout {
-            spacing: 12px;
-            cross-axis-alignment: center;
-
-            FieldLabel {
-                text: "手势";
-            }
-
-            GestureSelect {
-                width: 198px;
-                icons: root.icons;
-                choice <=> root.choice;
-            }
-
-            FieldLabel {
-                text: "名称";
-            }
-
-            LineEdit {
-                height: 44px;
-                text <=> root.action-name;
-                placeholder-text: "动作名称";
-            }
+        FieldLabel {
+            text: "动作";
         }
 
-        HorizontalLayout {
-            cross-axis-alignment: center;
+        Rectangle { }
 
-            FieldLabel {
-                text: "动作";
-            }
-
-            Rectangle { }
-
-            Tabs {
-                width: 156px;
-                items: ["UI", "代码"];
-                current: root.raw-mode ? 1 : 0;
-                selected(i) => { root.mode(i == 1); }
-            }
+        Tabs {
+            width: 156px;
+            items: ["UI", "代码"];
+            current: root.raw-mode ? 1 : 0;
+            selected(i) => { root.mode(i == 1); }
         }
+    }
 
-        if !root.raw-mode: VerticalLayout {
-            spacing: 8px;
+    if !root.raw-mode: VerticalLayout {
+        spacing: 8px;
 
-            list := ScrollView {
-                horizontal-scrollbar-policy: always-off;
-                content-width: self.visible-width;
-                content-height: rows.preferred-height;
+        list := ScrollView {
+            horizontal-scrollbar-policy: always-off;
+            content-width: self.visible-width;
+            content-height: rows.preferred-height;
 
-                rows := VerticalLayout {
-                    width: list.visible-width;
-                    height: self.preferred-height;
-                    spacing: 7px;
-                    for step[i] in root.steps: Card {
-                        height: step.op == 5 ? 90px : 52px;
+            rows := VerticalLayout {
+                width: list.visible-width;
+                height: self.preferred-height;
+                spacing: 7px;
+                for step[i] in root.steps: Card {
+                    height: step.op == 5 ? 90px : 52px;
 
-                        VerticalLayout {
-                            padding: 9px;
+                    VerticalLayout {
+                        padding: 9px;
+                        spacing: 4px;
+
+                        HorizontalLayout {
                             spacing: 4px;
+                            cross-axis-alignment: center;
 
-                            HorizontalLayout {
-                                spacing: 4px;
-                                cross-axis-alignment: center;
-
-                                Hint {
-                                    text: i + 1;
-                                    width: 20px;
-                                    horizontal-alignment: center;
-                                }
-
-                                SettingCombo {
-                                    width: 142px;
-                                    model: root.operations;
-                                    current-index: step.op;
-                                    selected(_) => { root.change-op(i,self.current-index); }
-                                }
-
-                                if step.options.length > 0: SettingCombo {
-                                    model: step.options;
-                                    current-index: step.choice;
-                                    selected(_) => { step.choice = self.current-index; root.validate(); }
-                                }
-                                if step.options.length == 0: LineEdit {
-                                    text: step.arg;
-                                    placeholder-text: step.op == 0 ? "如 Ctrl+Shift+T" : step.op == 5 ? "程序路径" : step.op == 6 ? "如 https://example.com" : step.op == 7 ? "要输入的文字" : "毫秒";
-                                    edited(s) => { step.arg = s; root.validate(); }
-                                }
-                                MoveButtons {
-                                    index: i;
-                                    count: root.steps.length;
-                                    moved(delta) => { root.modify(i, delta); }
-                                }
-
-                                DeleteButton {
-                                    enabled: root.steps.length > 1;
-                                    clicked => { root.modify(i, 0); }
-                                }
+                            Hint {
+                                text: i + 1;
+                                width: 20px;
+                                horizontal-alignment: center;
                             }
 
-                            if step.op == 5: HorizontalLayout {
-                                padding-left: 24px;
+                            SettingCombo {
+                                width: 142px;
+                                model: root.operations;
+                                current-index: step.op;
+                                selected(_) => { root.change-op(i,self.current-index); }
+                            }
 
-                                LineEdit {
-                                    text: step.extra;
-                                    placeholder-text: "启动参数（可选）";
-                                    edited(s) => { step.extra = s; root.validate(); }
-                                }
+                            if step.options.length > 0: SettingCombo {
+                                model: step.options;
+                                current-index: step.choice;
+                                selected(_) => { step.choice = self.current-index; root.validate(); }
+                            }
+                            if step.options.length == 0: LineEdit {
+                                text: step.arg;
+                                placeholder-text: step.op == 0 ? "如 Ctrl+Shift+T" : step.op == 5 ? "程序路径" : step.op == 6 ? "如 https://example.com" : step.op == 7 ? "要输入的文字" : "毫秒";
+                                edited(s) => { step.arg = s; root.validate(); }
+                            }
+                            MoveButtons {
+                                index: i;
+                                count: root.steps.length;
+                                moved(delta) => { root.modify(i, delta); }
+                            }
+
+                            DeleteButton {
+                                enabled: root.kind == 2 || root.steps.length > 1;
+                                clicked => { root.modify(i, 0); }
+                            }
+                        }
+
+                        if step.op == 5: HorizontalLayout {
+                            padding-left: 24px;
+
+                            LineEdit {
+                                text: step.extra;
+                                placeholder-text: "启动参数（可选）";
+                                edited(s) => { step.extra = s; root.validate(); }
                             }
                         }
                     }
                 }
             }
-
-            HorizontalLayout {
-                cross-axis-alignment: center;
-
-                Hint {
-                    text: "按列表顺序执行";
-                }
-
-                Rectangle { }
-
-                Link {
-                    text: "＋ 添加指令";
-                    clicked => { root.modify(-1, 0); }
-                }
-            }
-        }
-        if root.raw-mode: VerticalLayout {
-            spacing: 8px;
-
-            TextEdit {
-                text <=> root.raw;
-                edited(_) => { root.validate(); }
-            }
-
-            Hint {
-                text: "示例：[[\"SendKeys\", \"Ctrl+C\"], [\"Delay\", 200], [\"SendKeys\", \"Ctrl+V\"]]";
-            }
-        }
-        Hint {
-            text: root.problem == "" ? "指令有效" : root.problem;
-            color: root.problem == "" ? Theme.accent : Theme.danger;
-            height: 34px;
-            wrap: word-wrap;
-        }
-
-        HorizontalLayout {
-            alignment: end;
-            spacing: 10px;
-
-            ActionButton {
-                text: "取消";
-                clicked => { root.close(); }
-            }
-
-            ActionButton {
-                text: "保存";
-                primary: true;
-                clicked => { if root.save() { root.close(); } }
-            }
-        }
-    }
-}
-
-export component GroupDialog inherits Window {
-    title: "应用分组";
-    icon: @image-url("../assets/icon.png");
-    width: 480px;
-    height: 396px;
-    background: Theme.background;
-    in-out property <string> group-name;
-    in-out property <string> programs;
-    in property <string> problem;
-    callback windows() -> [TargetApp];
-    callback save() -> bool;
-
-    FocusScope {
-        focus-on-tab-navigation: false;
-    }
-
-    VerticalLayout {
-        padding: 22px;
-        spacing: 10px;
-
-        FieldLabel {
-            text: "分组名称";
-        }
-
-        LineEdit {
-            text <=> root.group-name;
-            placeholder-text: "例如 浏览器";
         }
 
         HorizontalLayout {
             cross-axis-alignment: center;
 
-            FieldLabel {
-                text: "程序列表";
+            Hint {
+                text: root.steps.length == 0 ? "未设置，保留原有功能" : "按列表顺序执行";
             }
 
             Rectangle { }
 
-            AppPicker {
-                query => { return root.windows(); }
-                picked(item) => { root.programs += (root.programs == "" ? "" : "\n") + item; }
+            Link {
+                text: "＋ 添加指令";
+                clicked => { root.modify(-1, 0); }
             }
         }
+    }
+    if root.raw-mode: VerticalLayout {
+        spacing: 8px;
 
         TextEdit {
-            text <=> root.programs;
-            placeholder-text: "每行一个程序名，例如 msedge.exe";
+            text <=> root.raw;
+            edited(_) => { root.validate(); }
         }
 
         Hint {
-            text: root.problem;
-            color: Theme.danger;
-            height: 22px;
-            overflow: elide;
+            text: "示例：[[\"SendKeys\", \"Ctrl+C\"], [\"Delay\", 200], [\"SendKeys\", \"Ctrl+V\"]]";
+        }
+    }
+    Hint {
+        text: root.problem == "" ? "指令有效" : root.problem;
+        color: root.problem == "" ? Theme.accent : Theme.danger;
+        height: 34px;
+        wrap: word-wrap;
+    }
+}
+
+export component GroupDialog inherits EditorDialog {
+    callback save <=> root.submit;
+    title: "应用分组";
+    width: 480px;
+    height: 396px;
+    in-out property <string> group-name;
+    in-out property <string> programs;
+    in property <string> problem;
+    callback windows() -> [TargetApp];
+
+    FieldLabel {
+        text: "分组名称";
+    }
+
+    LineEdit {
+        text <=> root.group-name;
+        placeholder-text: "例如 浏览器";
+    }
+
+    HorizontalLayout {
+        cross-axis-alignment: center;
+
+        FieldLabel {
+            text: "程序列表";
         }
 
-        HorizontalLayout {
-            alignment: end;
-            spacing: 10px;
+        Rectangle { }
 
-            ActionButton {
-                text: "取消";
-                clicked => { root.close(); }
-            }
-
-            ActionButton {
-                text: "保存";
-                primary: true;
-                clicked => { if root.save() { root.close(); } }
-            }
+        AppPicker {
+            query => { return root.windows(); }
+            picked(item) => { root.programs += (root.programs == "" ? "" : "\n") + item; }
         }
+    }
+
+    TextEdit {
+        text <=> root.programs;
+        placeholder-text: "每行一个程序名，例如 msedge.exe";
+    }
+
+    if root.problem != "": Hint {
+        text: root.problem;
+        color: Theme.danger;
+        height: 22px;
+        overflow: elide;
     }
 }

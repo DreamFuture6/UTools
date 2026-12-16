@@ -213,23 +213,10 @@ pub fn restart() -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    #[ignore = "读取 GitHub 发布信息并下载附件，不运行"]
-    fn github_download() -> Result<()> {
-        let tag = release()?;
-        let file = download(&tag)?;
-        println!("{tag}: {} bytes", file.as_file().metadata()?.len());
-        Ok(())
-    }
-
-    #[test]
-    fn release_selection() {
-        let feed = "<entry><id>repo/v4.1.2</id></entry><entry><id>repo/v4.1.10</id></entry><entry><id>repo/bad</id></entry>";
-        assert_eq!(latest(feed).unwrap(), "v4.1.10");
-        assert!(version("v0.1.1") < version("0.1.2"));
-        assert!(latest("<feed/>").is_err());
-    }
+#[test]
+fn release_selection() {
+    let feed = "<entry><id>repo/v4.1.2</id></entry><entry><id>repo/v4.1.10</id></entry><entry><id>repo/bad</id></entry>";
+    assert_eq!(latest(feed).unwrap(), "v4.1.10");
+    assert!(version("v0.1.1") < version("0.1.2"));
+    assert!(latest("<feed/>").is_err());
 }
