@@ -1,9 +1,9 @@
 use crate::utils::{capture_bounds, crop_image, image_for_ui};
 use crate::{Capture, InkLabel, Result};
 
-use slint::{Color, ComponentHandle, Model, ModelRc, VecModel};
+use slint::{Color, ComponentHandle, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString};
 use std::{cell::RefCell, fmt::Write, rc::Rc};
-use xcap::image::{RgbaImage, imageops};
+use xcap::image::{GenericImageView, ImageBuffer, Rgba, RgbaImage, imageops};
 
 type Point = (f32, f32);
 type Clip = [u32; 4];
@@ -19,7 +19,7 @@ struct Stroke {
     tool: i32,
     start: Point,
     last: Point,
-    points: Vec<Point>,
+    pencil: String,
     clip: Clip,
     serial: Option<i32>,
     working: Option<RgbaImage>,
@@ -42,6 +42,16 @@ fn show_frame(ui: &Capture, image: &RgbaImage) {
     ui.set_snapshot(image_for_ui(image));
 }
 
+fn snapshot(ui: &Capture, watermark: bool) -> Result<SharedPixelBuffer<Rgba8Pixel>> {
+    ui.set_exporting(true);
+    ui.set_watermark_mask(watermark);
+    let pixels = ui.window().take_snapshot();
+    // 出错时也要先恢复预览。
+    ui.set_watermark_mask(false);
+    ui.set_exporting(false);
+    Ok(pixels?)
+}
+
 fn point(ui: &Capture, u: f32, v: f32) -> Point {
     (
         u.clamp(0., 1.) * ui.get_canvas_width(),
@@ -49,33 +59,28 @@ fn point(ui: &Capture, u: f32, v: f32) -> Point {
     )
 }
 
-fn labels(ui: &Capture, rows: Vec<InkLabel>) {
-    ui.set_ink_labels(Rc::new(VecModel::from(rows)).into());
-}
-
-fn label(
+fn show_label(
     ui: &Capture,
-    p: Point,
-    width: f32,
-    height: f32,
-    text: String,
+    (x, y): Point,
+    (width, height): (f32, f32),
+    text: SharedString,
     size: f32,
     color: Color,
-    center: bool,
-) -> InkLabel {
-    InkLabel {
-        x: p.0,
-        y: p.1,
+    serial: bool,
+) {
+    ui.set_ink_labels(ModelRc::from([InkLabel {
+        x,
+        y,
         width,
         height,
-        text: text.into(),
+        text,
         color,
         size,
-        center,
-        bold: ui.get_text_bold(),
-        italic: ui.get_text_italic(),
+        center: serial,
+        bold: serial || ui.get_text_bold(),
+        italic: !serial && ui.get_text_italic(),
         family: ui.get_font_name(),
-    }
+    }]));
 }
 
 fn serial_text(mut n: i32, letters: bool) -> String {
@@ -97,19 +102,11 @@ fn serial_text(mut n: i32, letters: bool) -> String {
 }
 
 fn circle(cx: f32, cy: f32, rx: f32, ry: f32) -> String {
-    format!(
-        "M {} {} A {rx} {ry} 0 1 0 {} {} \
-         A {rx} {ry} 0 1 0 {} {} Z",
-        cx + rx,
-        cy,
-        cx - rx,
-        cy,
-        cx + rx,
-        cy
-    )
+    let (left, right) = (cx - rx, cx + rx);
+    format!("M {right} {cy} A {rx} {ry} 0 1 0 {left} {cy} A {rx} {ry} 0 1 0 {right} {cy} Z")
 }
 
-fn path_preview(ui: &Capture, s: &Stroke, p: Point) {
+fn path_preview(ui: &Capture, s: &mut Stroke, p: Point, released: bool) {
     let (a, mut b) = (s.start, p);
 
     if (s.tool == 1 || s.tool == 2) && ui.get_equal_sides() {
@@ -135,18 +132,12 @@ fn path_preview(ui: &Capture, s: &Stroke, p: Point) {
     let mut path = String::new();
 
     match s.tool {
-        1 if w >= 0.5 && h >= 0.5 => {
-            path = format!("M {x} {y} H {} V {} H {x} Z", x + w, y + h);
-
-            if ui.get_filled() {
-                ui.set_ink_fill(color);
-                ui.set_ink_width(0.);
-            }
-        }
-
-        2 if w >= 0.5 && h >= 0.5 => {
-            path = circle(x + w / 2., y + h / 2., w / 2., h / 2.);
-
+        1 | 2 if w >= 0.5 && h >= 0.5 => {
+            path = if s.tool == 1 {
+                format!("M {x} {y} H {} V {} H {x} Z", x + w, y + h)
+            } else {
+                circle(x + w / 2., y + h / 2., w / 2., h / 2.)
+            };
             if ui.get_filled() {
                 ui.set_ink_fill(color);
                 ui.set_ink_width(0.);
@@ -154,16 +145,20 @@ fn path_preview(ui: &Capture, s: &Stroke, p: Point) {
         }
 
         3 => {
-            let _ = write!(path, "M {} {}", a.0, a.1);
-
+            // 只追加新线段，微小移动从上次采纳的点开始累计。
+            let distance = (p.0 - s.last.0).hypot(p.1 - s.last.1);
+            if distance >= 0.25 || (released && distance > 0.) {
+                if s.pencil.is_empty() {
+                    let _ = write!(s.pencil, "M {} {}", a.0, a.1);
+                }
+                let _ = write!(s.pencil, " L {} {}", p.0, p.1);
+                s.last = p;
+            }
+            if !s.pencil.is_empty() {
+                return ui.set_ink_path(s.pencil.as_str().into());
+            }
             // 单击也留下圆点。
-            if s.points.len() == 1 {
-                let _ = write!(path, " L {} {}", a.0 + 0.01, a.1);
-            }
-
-            for &(px, py) in s.points.iter().skip(1) {
-                let _ = write!(path, " L {px} {py}");
-            }
+            path = format!("M {} {} L {} {}", a.0, a.1, a.0 + 0.01, a.1);
         }
 
         4 => {
@@ -203,7 +198,7 @@ fn path_preview(ui: &Capture, s: &Stroke, p: Point) {
 
             let text = serial_text(s.serial.unwrap_or(1), ui.get_serial_format() == 1);
 
-            let diameter = (size * 1.8).max(text.chars().count() as f32 * size * 0.7 + 12.);
+            let diameter = (size * 1.8).max(text.len() as f32 * size * 0.7 + 12.);
 
             let style = ui.get_serial_style();
 
@@ -211,31 +206,21 @@ fn path_preview(ui: &Capture, s: &Stroke, p: Point) {
                 path = circle(a.0, a.1, diameter / 2., diameter / 2.);
             }
 
-            if style == 0 {
-                ui.set_ink_fill(color);
-            }
-
             let ink = if style == 0 {
+                ui.set_ink_fill(color);
                 Color::from_rgb_u8(255, 255, 255)
             } else {
                 color
             };
-
-            let mut item = label(
+            show_label(
                 ui,
                 (a.0 - diameter / 2., a.1 - diameter / 2.),
-                diameter,
-                diameter,
-                text,
+                (diameter, diameter),
+                text.into(),
                 size,
                 ink,
                 true,
             );
-
-            item.bold = true;
-            item.italic = false;
-
-            labels(ui, vec![item]);
         }
 
         _ => {}
@@ -244,28 +229,28 @@ fn path_preview(ui: &Capture, s: &Stroke, p: Point) {
     ui.set_ink_path(path.into());
 }
 
-// 根据线段到像素的距离计算连续圆头笔刷。
-// 快速移动鼠标时，中间也会被覆盖。
-fn raster_preview(
+fn preview_stroke(
     ui: &Capture,
     original: Option<&RgbaImage>,
     frame: &RgbaImage,
     s: &mut Stroke,
     p: Point,
+    released: bool,
 ) {
+    let Some(working) = &mut s.working else {
+        return path_preview(ui, s, p, released);
+    };
     let sx = frame.width() as f32 / ui.get_canvas_width().max(1.);
     let sy = frame.height() as f32 / ui.get_canvas_height().max(1.);
-
     let to_pixel = |v: Point| (v.0 * sx, v.1 * sy);
 
     let rectangular = ui.get_effect_shape() == 1;
-
-    let (a, b) = (
-        to_pixel(if rectangular { s.start } else { s.last }),
-        to_pixel(p),
-    );
-
+    let a = to_pixel(if rectangular { s.start } else { s.last });
+    let b = to_pixel(p);
+    s.last = p;
     let radius = if rectangular {
+        // 矩形拖动从笔画开始前的图像重新预览。
+        working.clone_from(frame);
         0.
     } else {
         ui.get_brush_size().max(1) as f32 * (sx + sy) / 4.
@@ -273,39 +258,27 @@ fn raster_preview(
 
     let [left, top, right, bottom] = s.clip;
 
-    let x0 = (a.0.min(b.0) - radius)
-        .floor()
-        .max(left as f32)
-        .min(right as f32) as u32;
-
-    let y0 = (a.1.min(b.1) - radius)
-        .floor()
-        .max(top as f32)
-        .min(bottom as f32) as u32;
-
-    let x1 = (a.0.max(b.0) + radius)
-        .ceil()
-        .max(left as f32)
-        .min(right as f32) as u32;
-
-    let y1 = (a.1.max(b.1) + radius)
-        .ceil()
-        .max(top as f32)
-        .min(bottom as f32) as u32;
-
-    let working = s.working.as_mut().unwrap();
-
-    // 矩形拖动时从本次操作开始前的图像重新预览。
-    if rectangular {
-        working.clone_from(frame);
-    }
+    let span = |a: f32, b: f32, lo: u32, hi: u32| {
+        let start = ((a.min(b) - radius).floor() as u32).clamp(lo, hi);
+        let end = ((a.max(b) + radius).ceil() as u32).clamp(lo, hi);
+        start..end
+    };
+    let xs = span(a.0, b.0, left, right);
+    let ys = span(a.1, b.1, top, bottom);
 
     let (dx, dy) = (b.0 - a.0, b.1 - a.1);
     let denom = dx * dx + dy * dy;
 
-    for y in y0..y1 {
-        for x in x0..x1 {
+    // 马赛克使用选区内坐标，橡皮擦使用原图坐标。
+    let (source, ox, oy) = match (&s.effect, original) {
+        (Some(effect), _) => (effect, left, top),
+        (None, Some(image)) => (image, 0, 0),
+        (None, None) => return show_frame(ui, working),
+    };
+    for y in ys {
+        for x in xs.clone() {
             if !rectangular {
+                // 按像素到线段的距离画连续圆头笔刷，快速移动也不会断线。
                 let (px, py) = (x as f32 + 0.5 - a.0, y as f32 + 0.5 - a.1);
 
                 let t = if denom > 0. {
@@ -319,17 +292,7 @@ fn raster_preview(
                 }
             }
 
-            let pixel = if s.tool == 8 {
-                *s.effect.as_ref().unwrap().get_pixel(x - left, y - top)
-            } else {
-                let Some(original) = original else {
-                    continue;
-                };
-
-                *original.get_pixel(x, y)
-            };
-
-            working.put_pixel(x, y, pixel);
+            working.put_pixel(x, y, *source.get_pixel(x - ox, y - oy));
         }
     }
 
@@ -357,7 +320,7 @@ impl Editor {
         &mut self,
         ui: &Capture,
         frame: &mut RgbaImage,
-        after: &RgbaImage,
+        after: &impl GenericImageView<Pixel = Rgba<u8>>,
         clip: Clip,
         serial: Option<i32>,
     ) {
@@ -366,7 +329,7 @@ impl Editor {
 
         for y in top..bottom {
             for x in left..right {
-                if frame.get_pixel(x, y) != after.get_pixel(x, y) {
+                if *frame.get_pixel(x, y) != after.get_pixel(x, y) {
                     x0 = x0.min(x);
                     y0 = y0.min(y);
                     x1 = x1.max(x + 1);
@@ -386,11 +349,8 @@ impl Editor {
             before: crop_image(frame, [x0, y0, x1, y1]),
         });
 
-        for y in y0..y1 {
-            for x in x0..x1 {
-                frame.put_pixel(x, y, *after.get_pixel(x, y));
-            }
-        }
+        let changed = imageops::crop_imm(after, x0, y0, x1 - x0, y1 - y0);
+        imageops::replace(frame, &*changed, x0.into(), y0.into());
 
         if let Some(n) = serial {
             ui.set_serial_next(n.saturating_add(1));
@@ -409,50 +369,51 @@ impl Editor {
             return Ok(());
         }
 
-        ui.set_exporting(true);
-        let snapshot = ui.window().take_snapshot();
-
-        // 必须先恢复，再处理可能出现的错误。
-        ui.set_exporting(false);
-
-        let pixels = snapshot?;
+        let mut pixels = snapshot(ui, false)?;
 
         if pixels.width() != frame.width() || pixels.height() != frame.height() {
             return Err("截图窗口像素尺寸与原图不一致，标注未提交".into());
         }
 
-        let mut bytes = pixels.as_bytes().to_vec();
-
-        // 屏幕截图保持不透明。
-        for pixel in bytes.chunks_exact_mut(4) {
-            pixel[3] = 255;
+        // 直接借用快照缓冲区，截图保持不透明。
+        for pixel in pixels.make_mut_slice() {
+            pixel.a = 255;
         }
-
-        let after = RgbaImage::from_raw(pixels.width(), pixels.height(), bytes)
+        let after = ImageBuffer::from_raw(pixels.width(), pixels.height(), pixels.as_bytes())
             .ok_or("无效的标注像素缓冲区")?;
-
         self.apply(ui, frame, &after, clip, serial);
 
         Ok(())
     }
 
-    fn finish_preview(&self, ui: &Capture, frame: &RgbaImage) {
+    fn finish_preview(&mut self, ui: &Capture, frame: &RgbaImage) {
+        self.stroke = None;
         clear_ink(ui);
         show_frame(ui, frame);
         ui.set_can_undo(!self.history.is_empty());
     }
 
+    fn undo(&mut self, ui: &Capture, frame: &mut RgbaImage) {
+        // 未完成的笔画只取消预览，不消耗撤销记录。
+        if self.stroke.is_none()
+            && let Some(patch) = self.history.pop()
+        {
+            imageops::replace(frame, &patch.before, patch.x.into(), patch.y.into());
+            if let Some(n) = patch.serial {
+                ui.set_serial_next(n);
+            }
+        }
+        self.finish_preview(ui, frame);
+    }
+
     fn draw(&mut self, ui: &Capture, frame: &mut RgbaImage, kind: i32, u: f32, v: f32) {
         if kind == 3 {
-            self.stroke = None;
-            self.finish_preview(ui, frame);
-            return;
+            return self.finish_preview(ui, frame);
         }
 
         let p = point(ui, u, v);
 
         if kind == 0 {
-            self.stroke = None;
             self.finish_preview(ui, frame);
 
             let tool = ui.get_active_tool();
@@ -468,41 +429,30 @@ impl Editor {
                 return;
             }
 
-            // 马赛克效果基于本次按下前的图像生成一次。
-            // 拖动预览时不反复对已处理像素继续模糊。
-            let effect = if tool == 8 {
+            // 每次按下只生成一次马赛克，拖动时复用。
+            let effect = (tool == 8).then(|| {
                 let region = crop_image(frame, clip);
-
                 let scale = frame.width() as f32 / ui.get_canvas_width().max(1.);
-
                 let strength = (ui.get_effect_strength().max(1) as f32 * scale).max(1.);
-
-                Some(if ui.get_mosaic_mode() == 1 {
-                    imageops::blur(&region, strength / 2.)
-                } else {
-                    let small = imageops::resize(
-                        &region,
-                        (region.width() as f32 / strength).ceil().max(1.) as u32,
-                        (region.height() as f32 / strength).ceil().max(1.) as u32,
-                        imageops::FilterType::Triangle,
-                    );
-
-                    imageops::resize(
-                        &small,
-                        region.width(),
-                        region.height(),
-                        imageops::FilterType::Nearest,
-                    )
-                })
-            } else {
-                None
-            };
+                if ui.get_mosaic_mode() == 1 {
+                    return imageops::blur(&region, strength / 2.);
+                }
+                let (w, h) = region.dimensions();
+                let shrink = |n: u32| (n as f32 / strength).ceil().max(1.) as u32;
+                let small = imageops::resize(
+                    &region,
+                    shrink(w),
+                    shrink(h),
+                    imageops::FilterType::Triangle,
+                );
+                imageops::resize(&small, w, h, imageops::FilterType::Nearest)
+            });
 
             self.stroke = Some(Stroke {
                 tool,
                 start: p,
                 last: p,
-                points: vec![p],
+                pencil: String::new(),
                 clip,
                 serial: (tool == 6).then(|| ui.get_serial_next().max(1)),
                 working: (tool >= 8).then(|| frame.clone()),
@@ -514,29 +464,12 @@ impl Editor {
             return;
         };
 
-        if s.tool == 3 {
-            let previous = *s.points.last().unwrap();
-            let distance = (p.0 - previous.0).hypot(p.1 - previous.1);
-
-            if distance >= 0.25 || (kind == 2 && distance > 0.) {
-                s.points.push(p);
-            }
-        }
-
-        if s.tool >= 8 {
-            raster_preview(ui, self.original.as_ref(), frame, s, p);
-        } else {
-            path_preview(ui, s, p);
-        }
-
-        s.last = p;
-
+        preview_stroke(ui, self.original.as_ref(), frame, s, p, kind == 2);
         if kind == 2 {
-            let s = self.stroke.take().unwrap();
-
-            if let Some(working) = s.working {
-                self.apply(ui, frame, &working, s.clip, None);
-            } else if let Err(_e) = self.bake(ui, frame, s.clip, s.serial) {
+            let (clip, serial) = (s.clip, s.serial);
+            if let Some(working) = s.working.take() {
+                self.apply(ui, frame, &working, clip, None);
+            } else if let Err(_e) = self.bake(ui, frame, clip, serial) {
                 debug_log!("提交标注失败：{_e}");
             }
 
@@ -544,8 +477,7 @@ impl Editor {
         }
     }
 
-    fn text(&mut self, ui: &Capture, frame: &mut RgbaImage, text: String, u: f32, v: f32) {
-        self.stroke = None;
+    fn text(&mut self, ui: &Capture, frame: &mut RgbaImage, text: SharedString, u: f32, v: f32) {
         self.finish_preview(ui, frame);
 
         if text.trim().is_empty() {
@@ -553,23 +485,17 @@ impl Editor {
         }
 
         let p = point(ui, u, v);
-
         let width = (ui.get_crop_right() * ui.get_canvas_width() - p.0).max(1.);
-
         let height = (ui.get_crop_bottom() * ui.get_canvas_height() - p.1).max(1.);
 
-        labels(
+        show_label(
             ui,
-            vec![label(
-                ui,
-                p,
-                width,
-                height,
-                text,
-                ui.get_text_size().max(8) as f32,
-                ui.get_pen_color(),
-                false,
-            )],
+            p,
+            (width, height),
+            text,
+            ui.get_text_size().max(8) as f32,
+            ui.get_pen_color(),
+            false,
         );
 
         let clip = capture_bounds(ui, frame.dimensions());
@@ -582,7 +508,6 @@ impl Editor {
     }
 
     fn watermark(&mut self, ui: &Capture, frame: &mut RgbaImage) {
-        self.stroke = None;
         self.finish_preview(ui, frame);
 
         if ui.get_watermark_text().trim().is_empty() {
@@ -609,16 +534,8 @@ impl Editor {
             return;
         }
 
-        // 使用Slint生成白字黑底的文字遮罩
-        ui.set_exporting(true);
-        ui.set_watermark_mask(true);
-
-        let snapshot = ui.window().take_snapshot();
-
-        ui.set_watermark_mask(false);
-        ui.set_exporting(false);
-
-        let pixels = match snapshot {
+        // 黑字白底，按灰度反算文字覆盖率。
+        let pixels = match snapshot(ui, true) {
             Ok(pixels) => pixels,
             Err(_e) => {
                 debug_log!("水印渲染失败：{_e}");
@@ -630,7 +547,7 @@ impl Editor {
             return;
         }
 
-        let bytes = pixels.as_bytes();
+        let mask = pixels.as_slice();
         let stride = pixels.width() as usize;
 
         // 获取文字遮罩的灰度值
@@ -638,7 +555,7 @@ impl Editor {
             if x < 0 || y < 0 || x >= w as i32 || y >= h as i32 {
                 return 0.;
             }
-            let gray = bytes[(y as usize * stride + x as usize) * 4];
+            let gray = mask[y as usize * stride + x as usize].r;
             (255 - gray) as f32 / 255.
         };
 
@@ -694,18 +611,14 @@ impl Editor {
                 }
 
                 // 将水印颜色合成到原截图
-                let mut pixel = *frame.get_pixel(x, y);
-
+                let pixel = after.get_pixel_mut(x, y);
                 for c in 0..3 {
                     pixel[c] =
                         (pixel[c] as f32 * (1. - alpha) + rgb[c] as f32 * alpha).round() as u8;
                 }
-
-                after.put_pixel(x, y, pixel);
             }
         }
 
-        // 沿用已有的撤销历史和图像更新逻辑
         self.apply(ui, frame, &after, clip, None);
         self.finish_preview(ui, frame);
     }
@@ -714,88 +627,40 @@ impl Editor {
 pub fn install(ui: &Capture, frame: Rc<RefCell<Option<RgbaImage>>>) -> Rc<RefCell<Editor>> {
     let editor = Rc::new(RefCell::new(Editor::default()));
 
-    let (weak, f, e) = (ui.as_weak(), frame.clone(), editor.clone());
-    ui.on_draw_event(move |kind, u, v| {
-        let Some(ui) = weak.upgrade() else {
-            return;
-        };
-
-        let mut frame = f.borrow_mut();
-
-        if let Some(image) = frame.as_mut() {
-            e.borrow_mut().draw(&ui, image, kind, u, v);
-        }
-    });
-
-    let (weak, f, e) = (ui.as_weak(), frame.clone(), editor.clone());
-
-    ui.on_commit_text(move |text, u, v| {
-        let Some(ui) = weak.upgrade() else {
-            return;
-        };
-
-        let mut frame = f.borrow_mut();
-
-        if let Some(image) = frame.as_mut() {
-            e.borrow_mut().text(&ui, image, text.to_string(), u, v);
-        }
-    });
-
-    let (weak, f, e) = (ui.as_weak(), frame.clone(), editor.clone());
-
-    ui.on_apply_watermark(move || {
-        let Some(ui) = weak.upgrade() else {
-            return;
-        };
-
-        let mut frame = f.borrow_mut();
-
-        if let Some(image) = frame.as_mut() {
-            e.borrow_mut().watermark(&ui, image);
-        }
-    });
-
-    let (weak, f, e) = (ui.as_weak(), frame.clone(), editor.clone());
-
-    ui.on_undo_edit(move || {
-        let Some(ui) = weak.upgrade() else {
-            return;
-        };
-
-        let (mut state, mut frame) = (e.borrow_mut(), f.borrow_mut());
-
-        let Some(image) = frame.as_mut() else {
-            return;
-        };
-
-        // 如果存在未完成笔画，只取消预览。
-        if state.stroke.take().is_none() {
-            if let Some(patch) = state.history.pop() {
-                imageops::replace(image, &patch.before, patch.x as i64, patch.y as i64);
-
-                if let Some(n) = patch.serial {
-                    ui.set_serial_next(n);
-                }
+    let edit = {
+        let (weak, frame, editor) = (ui.as_weak(), frame.clone(), editor.clone());
+        move |action: &dyn Fn(&mut Editor, &Capture, &mut RgbaImage)| {
+            if let Some(ui) = weak.upgrade()
+                && let Some(image) = frame.borrow_mut().as_mut()
+            {
+                action(&mut editor.borrow_mut(), &ui, image);
             }
         }
+    };
 
-        state.finish_preview(&ui, image);
+    let draw = edit.clone();
+    ui.on_draw_event(move |kind, u, v| draw(&|e, ui, image| e.draw(ui, image, kind, u, v)));
+    let commit = edit.clone();
+    ui.on_commit_text(move |text, u, v| {
+        commit(&|e, ui, image| e.text(ui, image, text.clone(), u, v));
     });
+    let watermark = edit.clone();
+    ui.on_apply_watermark(move || watermark(&Editor::watermark));
+    ui.on_undo_edit(move || edit(&Editor::undo));
 
-    let (weak, f, e) = (ui.as_weak(), frame, editor.clone());
-
+    // 打开截图窗口时，reset 先于新图到达。
+    let (weak, e) = (ui.as_weak(), editor.clone());
     ui.on_reset_edit(move || {
         let Some(ui) = weak.upgrade() else {
             return;
         };
 
         let mut state = e.borrow_mut();
-
         state.stroke = None;
         state.history.clear();
 
         if let Some(original) = &state.original {
-            *f.borrow_mut() = Some(original.clone());
+            frame.replace(Some(original.clone()));
             show_frame(&ui, original);
         }
 
@@ -805,4 +670,61 @@ pub fn install(ui: &Capture, frame: Rc<RefCell<Option<RgbaImage>>>) -> Rc<RefCel
     });
 
     editor
+}
+
+#[test]
+fn undo_and_reset_annotations() -> Result<()> {
+    use slint::platform::{
+        self, Platform, PlatformError, WindowAdapter, WindowEvent, software_renderer::*,
+    };
+
+    struct Offscreen;
+    impl Platform for Offscreen {
+        fn create_window_adapter(
+            &self,
+        ) -> std::result::Result<Rc<dyn WindowAdapter>, PlatformError> {
+            Ok(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer))
+        }
+    }
+
+    platform::set_platform(Box::new(Offscreen))?;
+    let ui = Capture::new()?;
+    let frame = Rc::new(RefCell::new(None));
+    let editor = install(&ui, frame.clone());
+    ui.set_serial_next(7);
+    ui.set_can_undo(true);
+    ui.invoke_reset();
+    assert_eq!(ui.get_serial_next(), 1);
+    assert!(!ui.get_can_undo());
+
+    let original = RgbaImage::from_pixel(320, 240, Rgba([255; 4]));
+    frame.replace(Some(original.clone()));
+    editor.borrow_mut().start(&original);
+    show_frame(&ui, &original);
+    ui.show()?;
+    ui.window().set_size(slint::PhysicalSize::new(320, 240));
+    let button = platform::PointerEventButton::Left;
+    ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position: slint::LogicalPosition::new(300., 220.),
+        button,
+    });
+    ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position: slint::LogicalPosition::new(20., 20.),
+        button,
+    });
+
+    ui.set_active_tool(6);
+    ui.invoke_draw_event(0, 0.5, 0.5);
+    ui.invoke_draw_event(2, 0.5, 0.5);
+    assert!(frame.borrow().as_ref() != Some(&original));
+    ui.invoke_draw_event(0, 0.3, 0.3);
+    ui.invoke_undo_edit();
+    assert!(ui.get_can_undo());
+    assert_eq!(ui.get_serial_next(), 2);
+    ui.invoke_undo_edit();
+    assert!(!ui.get_can_undo());
+    assert_eq!(ui.get_serial_next(), 1);
+    assert!(frame.borrow().as_ref() == Some(&original));
+    ui.hide()?;
+    Ok(())
 }

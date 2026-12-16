@@ -113,8 +113,24 @@ pub(crate) fn focus_window(window: &slint::Window) {
 pub(crate) fn prepare_tool_window(window: &Window) {
     use slint::winit_030::winit::platform::windows::WindowExtWindows;
 
+    disable_animation(window);
     window.set_skip_taskbar(true);
     window.set_undecorated_shadow(false);
+}
+
+#[cfg(windows)]
+pub fn disable_animation(window: &Window) {
+    use windows_sys::Win32::Graphics::Dwm::*;
+    if let Ok(hwnd) = win32_handle(window) {
+        unsafe {
+            DwmSetWindowAttribute(
+                hwnd.0,
+                DWMWA_TRANSITIONS_FORCEDISABLED as u32,
+                (&1i32 as *const i32).cast(),
+                4,
+            );
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]

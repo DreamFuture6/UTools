@@ -1,112 +1,177 @@
-# UTools
+<div align="center">
+  <img src="assets/icon.png" width="80" height="80" alt="UTools 图标">
+  <h1>UTools</h1>
+  <p><strong>轻量简约的桌面效率工具</strong> · Rust + Slint</p>
+  <p>截图标注 · 滚动长截图 · 桌面贴图 · 离线 OCR · 区域录屏 · 右键手势</p>
+  <p>
+    <a href="https://github.com/DreamFuture6/UTools/releases"><strong>下载 Windows 版</strong></a> ·
+    <a href="#快速上手">快速上手</a> ·
+    <a href="#使用指南">使用指南</a> ·
+    <a href="#从源码构建">从源码构建</a> ·
+    <a href="https://github.com/DreamFuture6/UTools/issues">反馈问题</a>
+  </p>
+</div>
 
-用 Rust 和 Slint 开发的轻量桌面工具，集成截图标注、长截图、贴图、本地文字识别、区域录屏和鼠标手势。主要面向 Windows。
+![截图工具栏，包含标注、文字识别、长截图、录屏、贴图、复制和保存](assets/capture-toolbar.png)
 
-![截图工具栏](assets/capture-toolbar.png)
+UTools 常驻系统托盘。按 <kbd>F1</kbd> 框选屏幕区域，即可在原处标注、提取文字、贴图或录屏。Windows 版只需一个可执行文件，录屏组件按需加载，OCR 模型默认在每次识别后释放内存。
 
-## 快速开始
+> [!NOTE]
+> **当前版本仅在 Windows 上测试过。** 跨平台适配仍在进行，Linux（X11）和 macOS 已有部分实现，欢迎从源码构建并反馈。区域录屏、全局鼠标手势、OCR 模型自动下载和应用内更新目前仅适用于 Windows。
 
-将 `UTools.exe` 放在可写目录中运行。程序常驻系统托盘，右键托盘图标可打开配置或退出。
+## 快速上手
 
-| 快捷键 | 操作 |
+从 [GitHub Releases](https://github.com/DreamFuture6/UTools/releases) 的 **Assets** 下载 `UTools.exe`，放到可写目录中直接运行。启动后默认不打开主窗口，右键托盘图标即可打开「配置」或退出。
+
+| 默认快捷键 | 操作 |
 | --- | --- |
-| **F1** | 框选截图，随后可标注、滚动截图、贴图或录屏 |
-| **F2** | 恢复最近关闭的贴图 |
-| **Shift + F2** | 关闭所有贴图 |
-| **F3** | 框选后直接识别文字 |
+| <kbd>F1</kbd> | 框选截图，按 `Ctrl+C` 复制，或按鼠标中键固定到桌面 |
+| <kbd>F2</kbd> | 恢复最近关闭的贴图，连续按可依次找回更早的贴图 |
+| <kbd>Shift</kbd> + <kbd>F2</kbd> | 关闭所有贴图，保留历史记录 |
+| <kbd>F3</kbd> | 框选文字，松开鼠标即开始识别 |
 
-可在任意显示器上框选，选区不能跨屏。在「配置 → 快捷键」中点击按键框即可改键，按 Esc 取消编辑。
+可在任意显示器上框选，单个选区不能跨屏。要修改快捷键，在「配置 → 快捷键」中点击按键框并输入新组合，按 `Esc` 可取消编辑。
+
+## 使用指南
+
+### 截图、长截图与贴图
+
+- **标注截图**　用矩形、椭圆、箭头、画笔、文字和序列号标记重点，也可以添加水印、马赛克或模糊效果。完成后复制到剪贴板或保存为 PNG。
+- **截取长页面**　框选可滚动的内容，点击「长截图」，选择垂直或水平方向后手动滚动。侧边预览实时更新，可裁剪两端后复制、保存或贴图。若预览边框变橙，试着滚回已捕获的区域重新匹配。
+- **对照参考图**　将选区固定到桌面，拖到合适的位置，用滚轮缩放。右键菜单中的「关闭」保留记录，「销毁」同时删除记录。
 
 <details>
-<summary>截图和贴图快捷键</summary>
+<summary>截图、取色和贴图的常用操作</summary>
 
-| 场景 | 快捷键 | 操作 |
+| 场景 | 默认操作 | 效果 |
 | --- | --- | --- |
-| 截图 | Ctrl + C / Ctrl + S | 复制 / 保存 |
-| 截图 | 鼠标中键 | 将选区固定到桌面 |
-| 截图 | Ctrl + Z / Ctrl + Enter | 撤销标注 / 完成文字输入 |
-| 取色 | C / Shift | 复制颜色值 / 切换 HEX 与 RGB |
-| 贴图 | 滚轮 / Ctrl + 滚轮 | 缩放 / 调整透明度，按住 Shift 可精调 |
-| 截图或贴图 | Esc | 取消截图或关闭当前贴图 |
+| 框选 | 按住 `Alt` | 指针以原速度的 1/5 移动，便于对齐像素 |
+| 取色 | `Shift` / `C` | 切换 HEX 与 RGB / 复制当前颜色值 |
+| 标注 | `Ctrl+Z` / `Ctrl+Enter` | 撤销标注 / 完成文字输入 |
+| 截图 | `Ctrl+C` / `Ctrl+S` | 复制 / 保存为 PNG |
+| 贴图 | 滚轮 / `Ctrl` + 滚轮 | 缩放 / 调整透明度，按住 `Shift` 可精调 |
+| 贴图 | 右键 | 复制、保存、关闭或销毁 |
+| 截图或贴图 | `Esc` | 取消截图或关闭当前贴图 |
 
 </details>
 
-## 本地文字识别
+### 离线文字识别
 
-按 **F3** 框选，文字会在原位置显示。拖选后按 Ctrl + C 复制，或点击「复制全部」并关闭结果窗口。
+按 <kbd>F3</kbd> 框选图片、视频或文档中的文字。识别层默认透明，可以直接在原画面上拖选字符，也可以从空白处框选多行，再按 `Ctrl+C` 复制。工具栏可切换文字显示，点击「复制全部」会在复制成功后关闭窗口。
 
-![文字识别结果](assets/ocr-result.png)
-
-识别由 [qppocr](https://github.com/qinwenhui/qppocr) 在本机完成，截图不会上传。Windows 首次使用时会询问是否下载约 30.65 MB 的模型，下载完成后继续识别当前选区，之后可离线使用。
-
-- **管理模型**　在「配置 → 性能」下载或删除模型、调整推理线程数。自动卸载只释放内存，保留模型文件。
-- **离线安装**　将 [模型目录](https://github.com/DreamFuture6/UTools/tree/dfcf9c85598d568d4257f840cfd84f5df5011b4e/assets/ocr) 复制到可执行文件旁的 `assets/ocr`，保留 `small` 子目录。
-
-## 区域录屏 · Windows
-
-按 **F1** 框选后点击「录制屏幕」，选择帧率和音源。电脑声音与麦克风可独立开关。停止后在原选区预览，拖动时间轴两端裁剪，选择 0.2×～4× 倍速和画质后导出 MP4。
-
-![录屏预览与裁剪](assets/record-preview-toolbar.png)
-
-## 鼠标手势 · Windows
-
-按住右键划动，松开执行，默认停顿 800 毫秒取消。上划复制，下划粘贴，左划后退，右划前进。全屏窗口和排除项不触发手势。
-
-在「配置 → 全局鼠标」中选择内置手势并绑定动作。程序只检查第一个匹配的分组，未找到已启用的对应手势时使用通用动作。「恢复默认值」只替换通用动作列表。
-
-![通用动作](assets/mouse-actions.png)
+识别由 [qppocr](https://github.com/qinwenhui/qppocr) 在本机完成，截图不会上传。Windows 首次使用时会询问是否下载约 30.65 MB 的模型。下载后会继续识别当前选区，以后可离线使用。
 
 <details>
-<summary>手势指令与分组示例</summary>
+<summary>手动安装模型与调整性能</summary>
 
-点击「从窗口添加」可将正在运行的程序加入分组。排除规则可填写程序名，或用 `Code.exe|设置` 排除标题包含“设置”的特定窗口。
+离线部署或在 Linux、macOS 上尝试 OCR 时，将仓库中的 [assets/ocr](assets/ocr) 复制到**可执行文件所在目录**，保留下列结构。使用 `cargo run` 调试时，目标目录为 `target/debug/assets/ocr/`。
 
-![从窗口添加](assets/group-picker.png)
+```text
+assets/ocr/
+├── cls.onnx
+├── dict.txt
+└── small/
+    ├── det.onnx
+    └── rec.onnx
+```
 
-动作可在界面中编排，也可用 JSON 编辑。指令按数组顺序执行，例如先打开网页，再启动记事本。
+「配置 → 性能」中的「OCR 模型自动卸载」只释放内存，保留模型文件。频繁识别时可关闭此选项，加快下次识别。推理线程数可设为 1～6，默认 4，重启后生效。
+
+</details>
+
+### 区域录屏
+
+按 <kbd>F1</kbd> 框选后点击「录制屏幕」。可选 5、16、24、30 或 60 FPS，电脑音频和麦克风可分别开启。录制结束后在原选区预览，拖动时间轴两端即可裁剪。导出 MP4 时可调整倍速（0.2×～4.0×）和画质（六档）。
+
+![录屏预览工具栏，可调整裁剪范围、播放倍速和导出画质](assets/record-preview-toolbar.png)
+
+### 右键手势
+
+按住右键划动，松开执行。默认上划复制、下划粘贴、左划后退、右划前进，停顿 800 毫秒取消。全屏时或在贴图上不会触发手势。
+
+在「配置 → 全局鼠标」中，可为 28 种内置手势绑定通用动作，也可以给一组程序单独设置动作。例如，只在浏览器中用某个手势复制网址，在其他程序中保留它原来的用途。
+
+<details>
+<summary>为浏览器添加「复制网址」手势</summary>
+
+1. 打开「特定动作 → 新建分组」，填写分组名称，通过「从窗口添加」选择浏览器并保存。
+2. 点击「添加动作」，选择空闲手势，名称填入「复制网址」。
+3. 切到「代码」，粘贴下方指令并保存。也可以在「UI」中逐条添加指令。
 
 ```json
 [
-  ["OpenUrl", "https://docs.slint.dev/"],
-  ["Execute", "notepad.exe"]
+  ["SendKeys", "Ctrl+L"],
+  ["Delay", 100],
+  ["SendKeys", "Ctrl+C"],
+  ["SendKeys", "Esc"]
 ]
 ```
 
+手势以按下右键时所在的窗口为准。UTools 先检查「排除程序」，再查找第一个包含该程序的分组。如果该组没有启用对应手势，就使用通用动作。排除规则可写程序名 `Code.exe`，也可用 `Code.exe|设置` 只排除标题含“设置”的窗口。
+
+[手势图例](assets/mouse-gestures.png) · [从窗口添加](assets/group-picker.png) · [通用动作](assets/mouse-actions.png)
+
+</details>
+
+<details>
+<summary>手势指令速查与窗口限制</summary>
+
+每个动作包含一条或多条指令，按数组顺序执行。每条指令的第一个元素是指令名，后面是参数。
+
 | 指令 | 参数 |
 | --- | --- |
-| `SendKeys` | 组合键，如 `Ctrl+Shift+T` |
-| `Window` | `Maximize`、`Minimize`、`Restore`、`Close`、`Top`、`TaskView`（Win+Tab）、`Switch`（Alt+Tab） |
-| `Execute` | 程序或文件路径，可在第三个元素填写启动参数 |
-| `OpenUrl` | HTTP 或 HTTPS 网址 |
+| `SendKeys` | 按键或组合键，如 `Ctrl+Shift+T` |
 | `Text` / `Delay` | 输入文字 / 等待毫秒数 |
-| `Screenshot` | `Capture`、`OCR` |
-| `Internal` | `Settings`、`Reopen`、`CloseAll`、`Exit` |
+| `Execute` | 程序或文件路径，第三个元素可填启动参数 |
+| `OpenUrl` | HTTP 或 HTTPS 网址 |
+| `Window` | `Maximize`、`Minimize`、`Restore`、`Close`、`Pin`（置顶）、`Top`（切换置顶）、`TaskView`、`Switch` |
+| `Internal` | `Capture`、`OCR`、`Reopen`、`CloseAll`、`Settings`、`Exit` |
+| `System` | `VolumeUp`、`VolumeDown`、`Mute`、`BrightnessUp`、`BrightnessDown`、`Lock`、`Sleep`、`Shutdown`、`Restart` |
 
-[手势图例](assets/mouse-gestures.png) · [动作编辑器](assets/mouse-editor.png) · [识别算法参考](https://depts.washington.edu/acelab/proj/dollar/)
+直接调整窗口的指令会跳过桌面、任务栏、托盘和开始菜单等系统界面。普通文件夹窗口仍可操作。任务视图（`Win+Tab`）与切换窗口（`Alt+Tab`）不受这项限制。
+
+如果仅在以管理员身份运行的窗口中看不到手势轨迹，请先尝试让两个程序都以普通权限运行。
 
 </details>
 
 ## 配置与数据
 
-设置保存在程序目录的 `settings.json`，可通过「导出 / 导入」迁移。贴图记录单独保存在 `cache/`，默认保留 100 条，可在「配置 → 截图」调整上限。降低上限会删除超出的最早记录。
+右键托盘图标打开「配置」，可选择浅色、深色或跟随系统，调整主题色、辅助线、像素放大镜和开机自启。长截图提供低、中、高三档性能设置，档位越高，采集越频繁。三档均保留原始分辨率。
 
-[通用设置](assets/settings.png) · [截图设置](assets/capture-settings.png) · [性能设置](assets/performance.png) · [关于](assets/about.png)
+<p align="center">
+  <img src="assets/settings.png" width="48%" alt="外观模式、主题颜色与开机自启">
+  <img src="assets/performance.png" width="48%" alt="长截图性能、OCR 模型和推理线程设置">
+</p>
+
+| 程序目录下的路径 | 用途 |
+| --- | --- |
+| `settings.json` | 偏好设置、快捷键和手势。可通过「导出 / 导入」迁移，不包含贴图和模型 |
+| `cache/` | 贴图与索引。默认保留最近关闭的 100 张，可在「配置 → 截图」中调整为 10～200 张。调低上限会删除超出的最早记录 |
+| `assets/ocr/` | 本地 OCR 模型与字典 |
+
+本文以当前源码为准，已发布版本的功能可能有所不同。Windows 版启动时会检查 GitHub 发布版本（含预发布版）。发现新版本后，在「配置 → 关于」点击「立即更新」并确认，程序才会下载更新并自动重启。
 
 ## 从源码构建
 
-安装 Rust 稳定版。Windows 使用 MSVC 工具链。
+安装 Rust 稳定版，Windows 使用 MSVC 工具链。Linux 当前使用 X11，暂不支持原生 Wayland。克隆仓库后，在项目根目录运行以下命令。
 
 ```bash
 cargo run --locked
 cargo test --locked
 ```
 
-Windows 单文件发布，产物为 `target/release/UTools.exe`，无需随附模型目录。
+在 Windows 上构建单文件版本，产物为 `target/release/UTools.exe`。程序内嵌界面资源，OCR 模型按需下载。
 
-```bash
+```powershell
 cargo rustc --release --locked --bin UTools -- -C target-feature=+crt-static
 ```
 
-常规测试跳过联网用例。验证模型下载和识别可运行 `cargo test --locked --bin UTools ocr::models::download_and_recognize -- --ignored`。
+常规测试跳过联网用例。要验证 Windows 上的模型下载和识别，可运行 `cargo test --locked --bin UTools ocr::models::download_and_recognize -- --ignored`。
+
+欢迎通过 [Issues](https://github.com/DreamFuture6/UTools/issues) 反馈问题。请附上系统版本、UTools 版本和复现步骤。涉及多屏时，请注明显示器排列与缩放比例。
+
+## 致谢与许可
+
+界面基于 [Slint](https://github.com/slint-ui/slint)，截图使用 [XCap](https://github.com/nashaofu/xcap)，文字识别使用 [qppocr](https://github.com/qinwenhui/qppocr)，手势算法参考 [$1 Recognizer](https://depts.washington.edu/acelab/proj/dollar/)。
 
 [DreamFuture6](https://github.com/DreamFuture6) · [GNU GPL v3](LICENSE)

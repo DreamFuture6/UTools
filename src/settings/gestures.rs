@@ -44,6 +44,40 @@ fn icons() -> ModelRc<GestureIcon> {
     }))
 }
 
+fn available_icons(
+    icons: &ModelRc<GestureIcon>,
+    list: &[Action],
+    editing: i32,
+) -> ModelRc<GestureIcon> {
+    model(icons.iter().filter(|icon| {
+        !list
+            .iter()
+            .enumerate()
+            .any(|(i, a)| i as i32 != editing && a.sign == icon.name.as_str())
+    }))
+}
+
+#[test]
+fn available_gestures_exclude_assigned_signs() {
+    let all = icons();
+    let mut actions = Config::default().global;
+    actions[0].enabled = false;
+    let free = available_icons(&all, &actions, -1);
+    assert_eq!(free.row_count() + actions.len(), all.row_count());
+    assert!(
+        !free
+            .iter()
+            .any(|icon| icon.name.as_str() == actions[0].sign)
+    );
+    let editing = available_icons(&all, &actions, 0);
+    assert_eq!(editing.row_count(), free.row_count() + 1);
+    assert!(
+        editing
+            .iter()
+            .any(|icon| icon.name.as_str() == actions[0].sign)
+    );
+}
+
 fn windows() -> ModelRc<TargetApp> {
     #[cfg(windows)]
     return model(
@@ -205,11 +239,22 @@ impl Manager {
             })
         });
         let m = self.clone();
+        let parent = ui.as_weak();
         g.on_reset_actions(move || {
-            m.update_mouse(|c, _| {
-                c.global = Config::default().global;
-                Ok(())
-            })
+            let m = m.clone();
+            super::prompt(
+                parent.upgrade().as_ref(),
+                "恢复通用动作",
+                "确定恢复通用动作？特定动作不受影响。",
+                "恢复默认值",
+                false,
+                move || {
+                    m.update_mouse(|c, _| {
+                        c.global = Config::default().global;
+                        Ok(())
+                    })
+                },
+            );
         });
         let m = self.clone();
         g.on_toggle_action(move |i| {
@@ -335,25 +380,28 @@ impl Manager {
         };
         let dialog = themed(GestureDialog::new()?);
         let g = ui.global::<MouseSettings>();
-        dialog.set_icons(g.get_icons());
         dialog.set_operations(model(OPS.iter().map(|op| op.1.into())));
         let idx = group_index(&g, &self.config.borrow().mouse);
         {
             let config = self.config.borrow();
             let list = config.mouse.list(idx);
+            let icons = available_icons(&g.get_icons(), list, index);
+            if icons.row_count() == 0 {
+                return Err("当前列表中的手势已全部使用".into());
+            }
             if let Some(a) = list.get(index as usize) {
                 dialog.set_action_name(a.name.as_str().into());
-                dialog.set_choice(SIGNS.iter().position(|s|s.0==a.sign).unwrap_or_default() as i32);
-                set_steps(&dialog, &a.commands);
-            } else {
                 dialog.set_choice(
-                    SIGNS
+                    icons
                         .iter()
-                        .position(|s| !list.iter().any(|a| a.enabled && a.sign == s.0))
+                        .position(|icon| icon.name.as_str() == a.sign)
                         .unwrap_or_default() as i32,
                 );
+                set_steps(&dialog, &a.commands);
+            } else {
                 dialog.set_steps(model(std::iter::once(step(0))));
             }
+            dialog.set_icons(icons);
         }
         bind_steps(&dialog);
         let m = self.clone();
@@ -366,7 +414,12 @@ impl Manager {
                 let list = list_mut(c, idx);
                 let action = Action {
                     name: d.get_action_name().trim().into(),
-                    sign: SIGNS[d.get_choice() as usize].0.into(),
+                    sign: d
+                        .get_icons()
+                        .row_data(d.get_choice() as usize)
+                        .ok_or("请选择手势")?
+                        .name
+                        .to_string(),
                     commands: commands(&d)?,
                     enabled: list
                         .get(index as usize)
@@ -391,17 +444,11 @@ impl Manager {
 }
 
 fn show_dialog<T: ComponentHandle + 'static>(ui: &Settings, d: T, slot: &Dialog<T>) -> Result<()> {
-    #[cfg(windows)]
-    fn enable(ui: &Settings, on: bool) {
-        use slint::winit_030::{WinitWindowAccessor, winit::platform::windows::WindowExtWindows};
-        ui.window().with_winit_window(|w| w.set_enable(on));
-    }
     let parent = ui.as_weak();
     let owner = Rc::downgrade(slot);
     d.window().on_close_requested(move || {
         if let Some(ui) = parent.upgrade() {
-            #[cfg(windows)]
-            enable(&ui, true);
+            super::enable(&ui, true);
             focus_window(ui.window());
         }
         if let Some(slot) = owner.upgrade() {
@@ -409,17 +456,7 @@ fn show_dialog<T: ComponentHandle + 'static>(ui: &Settings, d: T, slot: &Dialog<
         }
         slint::CloseRequestResponse::HideWindow
     });
-    d.show()?;
-    #[cfg(windows)]
-    enable(ui, false);
-    let origin = ui.window().position();
-    let size = ui.window().size();
-    let child = d.window().size();
-    d.window().set_position(slint::PhysicalPosition::new(
-        origin.x + (size.width as i32 - child.width as i32) / 2,
-        origin.y + (size.height as i32 - child.height as i32) / 2,
-    ));
-    focus_window(d.window());
+    super::show_child(Some(ui), &d)?;
     slot.replace(Some(d));
     Ok(())
 }

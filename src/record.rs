@@ -11,13 +11,14 @@ use crate::{Capture, RecordOverlay, RecordToolbar, Result, ToolMenu};
 use slint::winit_030::{EventResult, WinitWindowAccessor, winit};
 use slint::{ComponentHandle, LogicalSize, PhysicalPosition, Timer, TimerMode};
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
+    path::Path,
     rc::{Rc, Weak},
     sync::{
         Arc,
         atomic::{AtomicU8, AtomicU64, Ordering},
-        mpsc::{self, Receiver, TryRecvError},
     },
+    thread::{self, JoinHandle},
     time::Duration,
 };
 use windows::Win32::UI::WindowsAndMessaging::{SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE};
@@ -37,10 +38,24 @@ struct Session {
     control: Arc<AtomicU8>,
     elapsed_ms: Arc<AtomicU64>,
 
-    job: Option<Receiver<Reply>>,
-    join: Option<std::thread::JoinHandle<()>>,
-
+    job: Option<JoinHandle<Reply>>,
     discard: bool,
+}
+
+impl Session {
+    fn spawn(
+        &mut self,
+        name: &str,
+        task: impl FnOnce(&Path) -> Reply + Send + 'static,
+    ) -> Result<()> {
+        let cache = self.cache.clone();
+        self.job = Some(
+            thread::Builder::new()
+                .name(name.into())
+                .spawn(move || task(&cache.path().join("record.mp4")))?,
+        );
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -80,8 +95,6 @@ struct Manager {
 
     timer: Timer,
 
-    saving_dialog: Cell<bool>,
-
     // 最后释放，确保录制和导出线程、播放器都已退出。
     _platform: record_native::MfPlatform,
 }
@@ -102,22 +115,19 @@ impl Manager {
 
             timer: Timer::default(),
 
-            saving_dialog: Cell::new(false),
             _platform: record_native::MfPlatform::new()?,
         });
 
         let weak = Rc::downgrade(&m);
-
         m.bar.on_action(move |action| {
-            if let Some(m) = weak.upgrade() {
-                if let Err(e) = m.action(action) {
-                    notify("录屏操作失败", &e.to_string());
-                }
+            if let Some(m) = weak.upgrade()
+                && let Err(e) = m.action(action)
+            {
+                notify("录屏操作失败", &e.to_string());
             }
         });
 
         let weak = Rc::downgrade(&m);
-
         m.bar.on_menu_request(move |x, width, options, selected| {
             if let Some(m) = weak.upgrade() {
                 m.menu.set_menu_width(width);
@@ -143,56 +153,52 @@ impl Manager {
 
         let weak = Rc::downgrade(&m);
         m.menu.window().on_winit_window_event(move |_, event| {
-            if matches!(event, winit::event::WindowEvent::Focused(false)) {
-                if let Some(m) = weak.upgrade() {
-                    let _ = m.menu.hide();
-                }
+            if matches!(event, winit::event::WindowEvent::Focused(false))
+                && let Some(m) = weak.upgrade()
+            {
+                let _ = m.menu.hide();
             }
             EventResult::Propagate
         });
 
         let weak = Rc::downgrade(&m);
         m.bar.on_play_toggle(move || {
-            if let Some(m) = weak.upgrade() {
-                if let Err(e) = m.play_toggle() {
-                    notify("播放失败", &e.to_string());
-                }
+            if let Some(m) = weak.upgrade()
+                && let Err(e) = m.play_toggle()
+            {
+                notify("播放失败", &e.to_string());
             }
         });
 
         let weak = Rc::downgrade(&m);
-
         m.bar.on_seek(move |seconds| {
-            if let Some(m) = weak.upgrade() {
-                if let Some(player) = m.player.borrow().as_ref() {
-                    if player.ready() {
-                        let _ = player.pause();
-                        let _ = player.seek(seconds as f64);
-                    }
-                }
+            if let Some(m) = weak.upgrade()
+                && let Some(player) = m.player.borrow().as_ref()
+                && player.ready()
+            {
+                let _ = player.pause();
+                let _ = player.seek(seconds as f64);
             }
         });
 
         let weak = Rc::downgrade(&m);
-
         m.bar.on_save_request(move || {
-            if let Some(m) = weak.upgrade() {
-                if let Err(e) = m.save() {
-                    notify("保存视频失败", &e.to_string());
-                }
+            if let Some(m) = weak.upgrade()
+                && let Err(e) = m.save()
+            {
+                m.bar.set_busy(false);
+                notify("保存视频失败", &e.to_string());
             }
         });
 
         let weak = Rc::downgrade(&m);
-
         m.bar.on_speed_changed(move |rate| {
-            if let Some(m) = weak.upgrade() {
-                if let Some(player) = m.player.borrow().as_ref() {
-                    if let Err(e) = player.set_rate(rate as f64) {
-                        m.bar.set_speed(10);
-                        notify("设置播放倍速失败", &e.to_string());
-                    }
-                }
+            if let Some(m) = weak.upgrade()
+                && let Some(player) = m.player.borrow().as_ref()
+                && let Err(e) = player.set_rate(rate as f64)
+            {
+                m.bar.set_speed(10);
+                notify("设置播放倍速失败", &e.to_string());
             }
         });
 
@@ -256,18 +262,16 @@ impl Manager {
             elapsed_ms: Arc::new(AtomicU64::new(0)),
 
             job: None,
-            join: None,
-
             discard: false,
         });
 
         capture.hide()?;
         // 事件循环中按需创建的窗口要等原生句柄就绪后再定位、设置穿透。
-        self.overlay.window().winit_window().await?;
+        prepare_tool_window(self.overlay.window().winit_window().await?.as_ref());
         self.overlay.window().set_position(origin);
         self.overlay.window().set_size(size);
-        self.bar.window().winit_window().await?;
-        self.menu.window().winit_window().await?;
+        prepare_tool_window(self.bar.window().winit_window().await?.as_ref());
+        prepare_tool_window(self.menu.window().winit_window().await?.as_ref());
         self.prepare()?;
         self.overlay.show()?;
         configure_window(self.overlay.window(), true)?;
@@ -286,6 +290,11 @@ impl Manager {
         Ok(())
     }
 
+    fn set_phase(&self, phase: i32) {
+        self.bar.set_phase(phase);
+        self.overlay.set_phase(phase);
+    }
+
     // 初次进入和重新录制都停留在准备状态，保留选区、帧率和音频选项。
     fn prepare(&self) -> Result<()> {
         let state = self.session.borrow();
@@ -293,8 +302,7 @@ impl Manager {
 
         s.elapsed_ms.store(0, Ordering::Relaxed);
         self.bar.set_elapsed("00:00".into());
-        self.bar.set_phase(0);
-        self.overlay.set_phase(0);
+        self.set_phase(0);
         self.place_bar(s.spec, s.scale)
     }
 
@@ -359,36 +367,33 @@ impl Manager {
 
     // 控制操作
     fn action(&self, action: i32) -> Result<()> {
-        if self.bar.get_busy() || self.saving_dialog.get() {
+        if self.bar.get_busy() {
             return Ok(());
         }
 
         let _ = self.menu.hide();
-
         let phase = self.bar.get_phase();
-        if action == 2 {
-            if matches!(phase, 0 | 2 | 4) {
+        match (action, phase) {
+            (2, 0 | 2 | 4) => {
                 self.cancel();
+                return Ok(());
             }
-            return Ok(());
-        }
-
-        if action == 3 && matches!(phase, 0 | 4) {
-            self.player.borrow_mut().take();
-            self.timer.set_interval(Duration::from_millis(100));
-            self.bar.set_ready(false);
-            self.bar.set_playing(false);
-            return self.prepare();
+            (3, 0 | 4) => {
+                self.player.take();
+                self.timer.set_interval(Duration::from_millis(100));
+                self.bar.set_ready(false);
+                self.bar.set_playing(false);
+                return self.prepare();
+            }
+            _ => {}
         }
 
         let mut state = self.session.borrow_mut();
-
         let Some(s) = state.as_mut() else {
             return Ok(());
         };
 
-        match (action, phase) {
-            // 开始录制
+        let next = match (action, phase) {
             (0, 0) => {
                 s.control.store(RUNNING, Ordering::Relaxed);
                 s.spec.fps = self.bar.get_fps() as u32;
@@ -396,93 +401,45 @@ impl Manager {
                 s.spec.microphone = self.bar.get_microphone();
 
                 let spec = s.spec;
-                let cache = s.cache.clone();
                 let control = s.control.clone();
                 let elapsed = s.elapsed_ms.clone();
-
-                let (tx, rx) = mpsc::channel();
-
-                let handle = std::thread::Builder::new()
-                    .name("utools-record".into())
-                    .spawn(move || {
-                        let path = cache.path().join("record.mp4");
-                        let result = record_native::record(spec, &path, &control, &elapsed)
-                            .map_err(|e| e.to_string());
-
-                        let _ = tx.send(Reply::Recorded(result));
-                    })?;
-
-                s.job = Some(rx);
-                s.join = Some(handle);
-
-                self.bar.set_phase(1);
-                self.overlay.set_phase(1);
+                s.spawn("utools-record", move |path| {
+                    Reply::Recorded(
+                        record_native::record(spec, path, &control, &elapsed)
+                            .map_err(|e| e.to_string()),
+                    )
+                })?;
+                1
             }
-
-            // 暂停
             (0, 1) => {
                 s.control.store(PAUSED, Ordering::Relaxed);
-
-                self.bar.set_phase(2);
-                self.overlay.set_phase(2);
+                2
             }
-
-            // 继续
             (0, 2) => {
                 s.control.store(RUNNING, Ordering::Relaxed);
-
-                self.bar.set_phase(1);
-                self.overlay.set_phase(1);
+                1
             }
-
             // 暂停时重录也需等待后台释放文件，避免新旧录制同时写入。
             (1, 1 | 2) | (3, 2) => {
                 let mode = if action == 3 { CANCELLED } else { STOPPED };
                 s.control.store(mode, Ordering::Relaxed);
-
-                self.bar.set_phase(3);
-                self.overlay.set_phase(3);
+                3
             }
-
-            _ => {}
-        }
-
+            _ => return Ok(()),
+        };
+        self.set_phase(next);
         Ok(())
     }
 
     // 刷新计时器及后台任务状态
     fn poll(&self) {
-        let (seconds, reply, discard, join) = {
+        let (seconds, job, discard) = {
             let mut state = self.session.borrow_mut();
-
             let Some(s) = state.as_mut() else {
                 return;
             };
-
             let seconds = s.elapsed_ms.load(Ordering::Relaxed) / 1000;
-
-            let mut reply = None;
-
-            if let Some(job) = s.job.as_ref() {
-                match job.try_recv() {
-                    Ok(value) => reply = Some(value),
-
-                    Err(TryRecvError::Empty) => {}
-
-                    Err(TryRecvError::Disconnected) => {
-                        reply = Some(Reply::Recorded(Err("后台媒体任务异常结束".into())));
-                    }
-                }
-            }
-
-            let join = if reply.is_some() {
-                s.job = None;
-                s.join.take()
-            } else {
-                None
-            };
-
-            (seconds, reply, s.discard, join)
+            (seconds, s.job.take_if(|job| job.is_finished()), s.discard)
         };
 
         if self.bar.get_phase() != 4 {
@@ -490,54 +447,40 @@ impl Manager {
                 .set_elapsed(format!("{:02}:{:02}", seconds / 60, seconds % 60).into());
         }
 
-        // 收到完成消息后，等待后台线程彻底退出
-        if let Some(handle) = join {
-            if handle.join().is_err() {
-                self.close();
-                notify("后台媒体任务异常", "视频任务线程异常退出");
-                return;
-            }
-        }
-
-        if discard && reply.is_some() {
+        let Some(job) = job else {
+            return self.update_player();
+        };
+        let Ok(reply) = job.join() else {
             self.close();
+            notify("后台媒体任务异常", "视频任务线程异常退出");
             return;
+        };
+        if discard {
+            return self.close();
         }
 
         match reply {
-            Some(Reply::Recorded(Ok(Some(duration)))) => {
+            Reply::Recorded(Ok(Some(duration))) => {
                 if let Err(e) = self.open_preview(duration) {
                     notify("视频预览失败", &e.to_string());
                 }
             }
-
-            Some(Reply::Recorded(Ok(None))) => {
-                // 取消退出已由 discard 处理，重录只返回准备状态。
+            Reply::Recorded(Ok(None)) => {
                 if let Err(e) = self.prepare() {
                     self.close();
                     notify("重新录制失败", &e.to_string());
                 }
             }
-
-            Some(Reply::Recorded(Err(e))) => {
+            Reply::Recorded(Err(e)) => {
                 self.close();
-
                 notify("录屏失败", &e);
             }
-
-            Some(Reply::Exported(Ok(()))) => {
-                self.close();
-            }
-
-            Some(Reply::Exported(Err(e))) => {
+            Reply::Exported(Ok(())) => self.close(),
+            Reply::Exported(Err(e)) => {
                 self.bar.set_busy(false);
-
                 notify("视频保存失败", &e);
             }
-
-            None => {}
         }
-
         self.update_player();
     }
 
@@ -552,8 +495,7 @@ impl Manager {
         self.bar.set_trim_end(duration as f32);
         self.bar.set_position_seconds(0.);
         self.bar.set_speed(10);
-        self.bar.set_phase(4);
-        self.overlay.set_phase(4);
+        self.set_phase(4);
         self.place_bar(s.spec, s.scale)?;
 
         let player = self
@@ -614,9 +556,9 @@ impl Manager {
             return;
         }
 
-        self.bar.set_ready(player.ready());
-
-        if !player.ready() || self.bar.get_dragging() {
+        let ready = player.ready();
+        self.bar.set_ready(ready);
+        if !ready || self.bar.get_dragging() {
             return;
         }
 
@@ -638,21 +580,13 @@ impl Manager {
 
     // 保存视频
     fn save(&self) -> Result<()> {
-        if self.bar.get_busy() || self.saving_dialog.get() {
+        if self.bar.get_busy() {
             return Ok(());
         }
 
         if let Some(player) = self.player.borrow().as_ref() {
             let _ = player.pause();
         }
-
-        let cache = {
-            let state = self.session.borrow();
-
-            let s = state.as_ref().ok_or("录屏会话已经关闭")?;
-
-            s.cache.clone()
-        };
 
         let start = self.bar.get_trim_start() as f64;
         let end = self.bar.get_trim_end() as f64;
@@ -665,9 +599,7 @@ impl Manager {
         let speed = self.bar.get_speed() as u32;
         let stamp = local_timestamp();
 
-        self.saving_dialog.set(true);
         self.bar.set_busy(true);
-
         let selected = self
             .bar
             .window()
@@ -678,120 +610,72 @@ impl Manager {
             .set_file_name(format!("record_{stamp}.mp4"))
             .save_file();
 
-        self.saving_dialog.set(false);
-
         let Some(mut destination) = selected else {
             self.bar.set_busy(false);
             return Ok(());
         };
 
-        if destination.extension().is_none() {
-            destination.set_extension("mp4");
-        }
-
-        if !destination
-            .extension()
-            .and_then(|s| s.to_str())
-            .is_some_and(|s| s.eq_ignore_ascii_case("mp4"))
-        {
-            self.bar.set_busy(false);
-
-            return Err("请使用 .mp4 扩展名".into());
-        }
-
-        let (tx, rx) = mpsc::channel();
-
-        // 视频导出放在后台，避免阻塞 Slint
-        let handle = std::thread::Builder::new()
-            .name("utools-video-export".into())
-            .spawn(move || {
-                let source = cache.path().join("record.mp4");
-
-                let result =
-                    record_native::export_video(&source, &destination, start, end, quality, speed)
-                        .map_err(|e| e.to_string());
-
-                let _ = tx.send(Reply::Exported(result));
-            });
-
-        let handle = match handle {
-            Ok(handle) => handle,
-
-            Err(e) => {
-                self.bar.set_busy(false);
-                return Err(e.into());
+        match destination.extension() {
+            None => {
+                destination.set_extension("mp4");
             }
-        };
-
-        if let Some(s) = self.session.borrow_mut().as_mut() {
-            s.job = Some(rx);
-            s.join = Some(handle);
+            Some(ext) if ext.eq_ignore_ascii_case("mp4") => {}
+            _ => return Err("请使用 .mp4 扩展名".into()),
         }
 
-        Ok(())
+        let mut state = self.session.borrow_mut();
+        let s = state.as_mut().ok_or("录屏会话已经关闭")?;
+        s.spawn("utools-video-export", move |source| {
+            Reply::Exported(
+                record_native::export_video(source, &destination, start, end, quality, speed)
+                    .map_err(|e| e.to_string()),
+            )
+        })
     }
 
     // 取消及释放资源
     fn cancel(&self) {
-        // 正在导出时避免删除原始录屏文件
-        if self.saving_dialog.get() || self.bar.get_busy() {
+        if self.bar.get_busy() {
             return;
         }
 
-        let waiting = {
-            let mut state = self.session.borrow_mut();
-
-            if let Some(s) = state.as_mut() {
-                if s.job.is_some() {
-                    s.discard = true;
-
-                    s.control.store(CANCELLED, Ordering::Relaxed);
-
-                    true
-                } else {
-                    false
-                }
-            } else {
-                false
-            }
-        };
-
-        if waiting {
-            let _ = self.overlay.hide();
-            let _ = self.bar.hide();
+        if let Some(s) = self.session.borrow_mut().as_mut()
+            && s.job.is_some()
+        {
+            s.discard = true;
+            s.control.store(CANCELLED, Ordering::Relaxed);
         } else {
-            self.close();
+            return self.close();
         }
+        let _ = self.overlay.hide();
+        let _ = self.bar.hide();
+    }
+
+    fn shutdown(&self) {
+        self.timer.stop();
+        let mut session = self.session.take();
+        if let Some(s) = session.as_mut() {
+            s.control.store(CANCELLED, Ordering::SeqCst);
+            if let Some(job) = s.job.take()
+                && job.join().is_err()
+            {
+                debug_log!("[REC] Worker shutdown failed");
+            }
+        }
+        // 播放器关闭文件后才能删除临时目录。
+        self.player.take();
+        drop(session);
     }
 
     fn close(&self) {
-        self.timer.stop();
-
-        // 先通知后台线程退出
-        let mut session = self.session.borrow_mut().take();
-
-        if let Some(s) = session.as_mut() {
-            s.control.store(CANCELLED, Ordering::SeqCst);
-
-            // 等待后台线程完成资源释放
-            if let Some(handle) = s.join.take() {
-                if handle.join().is_err() {
-                    debug_log!("[REC] Worker shutdown failed");
-                }
-            }
-        }
-
-        // 播放器关闭文件后才能删除临时目录。
-        self.player.borrow_mut().take();
-        drop(session);
-
+        self.shutdown();
         let _ = self.menu.hide();
         let _ = self.bar.hide();
         let _ = self.overlay.hide();
 
         // 回调只持有弱引用，当前回调返回后即销毁所有录屏窗口。
         if let Some(owner) = self.owner.upgrade() {
-            owner.active.borrow_mut().take();
+            owner.active.take();
         }
     }
 }
@@ -805,7 +689,6 @@ fn configure_window(window: &slint::Window, through: bool) -> Result<()> {
         .with_winit_window(|w| -> Result<()> {
             w.set_cursor_hittest(!through)?;
 
-            prepare_tool_window(w);
             let hwnd = win32_handle(w)?;
 
             unsafe {
@@ -823,19 +706,6 @@ fn configure_window(window: &slint::Window, through: bool) -> Result<()> {
 
 impl Drop for Manager {
     fn drop(&mut self) {
-        self.timer.stop();
-
-        // 先通知后台线程停止
-        if let Some(session) = self.session.get_mut().as_mut() {
-            session.control.store(CANCELLED, Ordering::SeqCst);
-            if let Some(handle) = session.join.take() {
-                if handle.join().is_err() {
-                    debug_log!("[REC] Background worker panicked");
-                }
-            }
-        }
-
-        // 最后关闭播放器，释放 Media Engine
-        self.player.get_mut().take();
+        self.shutdown();
     }
 }

@@ -1,6 +1,13 @@
 import { ClickArea, ToolText, ToolSpinBox } from "controls.slint";
 import { Theme } from "theme.slint";
+import { ComboBox } from "std-widgets.slint";
 export { ClickArea }
+export component SettingCombo inherits ComboBox {
+    changed accessible-expanded => {
+        if !self.accessible-expanded { self.clear-focus(); }
+    }
+}
+
 export component Label inherits ToolText {
     font-size: 14px;
     vertical-alignment: center;

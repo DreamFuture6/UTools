@@ -128,6 +128,30 @@ impl Session {
             let overlay = &screen.ui;
             let window = overlay.window();
             window.winit_window().await?;
+            #[cfg(windows)]
+            {
+                use windows_sys::Win32::{Foundation::POINT, Graphics::Gdi::*};
+                window.with_winit_window(crate::utils::prepare_tool_window);
+                let pt = POINT {
+                    x: monitor.x()?,
+                    y: monitor.y()?,
+                };
+                let mut info = MONITORINFO {
+                    cbSize: size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if unsafe {
+                    GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mut info)
+                } != 0
+                {
+                    let (s, w) = (info.rcMonitor, info.rcWork);
+                    let scale = monitor.scale_factor()?;
+                    overlay.set_work_left((w.left - s.left) as f32 / scale);
+                    overlay.set_work_top((w.top - s.top) as f32 / scale);
+                    overlay.set_work_right((s.right - w.right) as f32 / scale);
+                    overlay.set_work_bottom((s.bottom - w.bottom) as f32 / scale);
+                }
+            }
             // 设置窗口位置和尺寸
             // macOS 的 Monitor 坐标以点表示，其余平台使用物理像素。
             #[cfg(target_os = "macos")]
@@ -163,11 +187,6 @@ impl Session {
         // 所有快照就绪后再显示，避免把其它截图窗口拍进去。
         for screen in self.screens.borrow().iter() {
             screen.ui.show()?;
-            #[cfg(windows)]
-            screen
-                .ui
-                .window()
-                .with_winit_window(crate::utils::prepare_tool_window);
         }
         Ok(())
     }

@@ -13,7 +13,7 @@ use slint::winit_030::{EventResult, WinitWindowAccessor, winit};
 use slint::{ComponentHandle, Image, PhysicalPosition, Timer, TimerMode};
 
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
     rc::Rc,
     sync::mpsc::{self, Receiver, Sender, SyncSender},
     time::{Duration, Instant},
@@ -31,6 +31,7 @@ enum Command {
     Reset,
 }
 
+#[derive(Default)]
 struct View {
     preview: Option<RgbaImage>,
     width: u32,
@@ -60,7 +61,7 @@ struct Session {
 #[derive(Clone, Copy)]
 struct Layout {
     bar: [f32; 2],
-    preview: [f32; 4],
+    preview: [f32; 3],
 }
 
 pub struct Manager {
@@ -73,7 +74,6 @@ pub struct Manager {
 
     session: RefCell<Option<Session>>,
     timer: Timer,
-    busy: Cell<bool>,
 }
 
 impl Manager {
@@ -89,7 +89,6 @@ impl Manager {
             clipboard,
             session: RefCell::new(None),
             timer: Timer::default(),
-            busy: Cell::new(false),
         });
 
         let weak = Rc::downgrade(&m);
@@ -116,10 +115,10 @@ impl Manager {
 
         let weak = Rc::downgrade(&m);
         m.menu.window().on_winit_window_event(move |_, event| {
-            if matches!(event, winit::event::WindowEvent::Focused(false)) {
-                if let Some(m) = weak.upgrade() {
-                    let _ = m.menu.hide();
-                }
+            if matches!(event, winit::event::WindowEvent::Focused(false))
+                && let Some(m) = weak.upgrade()
+            {
+                let _ = m.menu.hide();
             }
 
             EventResult::Propagate
@@ -199,18 +198,13 @@ impl Manager {
         self.overlay.set_region_height(area[3] - area[1]);
 
         self.overlay.set_has_preview(false);
-        self.overlay.set_matched(false);
-        self.overlay.set_running(true);
+        self.set_status(true, false);
 
         self.bar.set_image_width((x1 - x0) as i32);
         self.bar.set_image_height((y1 - y0) as i32);
         self.bar.set_horizontal(false);
-        self.bar.set_running(true);
-        self.bar.set_can_crop(false);
         self.bar.set_can_export(false);
         self.bar.set_busy(false);
-
-        self.busy.set(false);
 
         let (tx, commands) = mpsc::channel();
         let (replies, rx) = mpsc::sync_channel(2);
@@ -262,6 +256,10 @@ impl Manager {
         let session = self.session.borrow();
         let s = session.as_ref().ok_or("长截图已经关闭")?;
 
+        #[cfg(windows)]
+        for window in [self.overlay.window(), self.bar.window(), self.menu.window()] {
+            window.with_winit_window(crate::utils::prepare_tool_window);
+        }
         self.overlay.show()?;
         configure_window(self.overlay.window(), true)?;
 
@@ -279,7 +277,7 @@ impl Manager {
     }
 
     fn open_menu(&self, x: f32, y: f32) -> Result<()> {
-        if self.busy.get() {
+        if self.bar.get_busy() {
             return Ok(());
         }
 
@@ -346,7 +344,6 @@ impl Manager {
             .is_some_and(|s| s.tx.send(command).is_err());
 
         if failed {
-            self.busy.set(false);
             self.bar.set_busy(false);
         }
     }
@@ -357,7 +354,7 @@ impl Manager {
             return;
         }
 
-        if self.busy.get() {
+        if self.bar.get_busy() {
             return;
         }
 
@@ -371,7 +368,6 @@ impl Manager {
             6 | 7 => self.send(Command::Crop(action == 6)),
 
             1 | 2 | 4 => {
-                self.busy.set(true);
                 self.bar.set_busy(true);
                 self.send(Command::Export(action));
             }
@@ -393,16 +389,11 @@ impl Manager {
                 Some(Reply::View(v)) => self.update(v),
 
                 Some(Reply::Error) => {
-                    self.busy.set(false);
                     self.bar.set_busy(false);
-                    self.bar.set_running(false);
-                    self.overlay.set_matched(false);
-                    self.overlay.set_running(false);
-                    self.bar.set_can_crop(false);
+                    self.set_status(false, false);
                 }
 
                 Some(Reply::Export(action, image)) => {
-                    self.busy.set(false);
                     self.bar.set_busy(false);
                     let _ = self.export(action, image);
                 }
@@ -410,6 +401,13 @@ impl Manager {
                 None => break,
             }
         }
+    }
+
+    fn set_status(&self, running: bool, matched: bool) {
+        self.bar.set_running(running);
+        self.bar.set_can_crop(matched);
+        self.overlay.set_matched(matched);
+        self.overlay.set_running(running);
     }
 
     fn update(&self, v: View) {
@@ -424,17 +422,13 @@ impl Manager {
         self.bar.set_image_width(v.width as i32);
         self.bar.set_image_height(v.height as i32);
         self.bar.set_horizontal(v.horizontal);
-        self.bar.set_running(v.running);
-        self.bar.set_can_crop(v.matched);
+        self.set_status(v.running, v.matched);
         self.bar.set_can_export(has_image);
-
-        self.overlay.set_matched(v.matched);
-        self.overlay.set_running(v.running);
         self.overlay.set_has_preview(has_image);
 
         // 仅在长图发生变化时更新蓝框和缩略图
         if let Some(image) = v.preview {
-            let [x, _, w, h] = s.layout.preview;
+            let [x, w, h] = s.layout.preview;
 
             let ratio =
                 ((w - 2.0 * BORDER) / v.width as f32).min((h - 2.0 * BORDER) / v.height as f32);
@@ -484,22 +478,10 @@ impl Manager {
                 // 隐藏长截图遮罩、工具栏及预览窗口
                 self.hide_windows();
 
-                match save_image_dialog(&image) {
-                    Ok(true) => {
-                        // 保存成功，继续执行后面的 self.close()
-                    }
-
-                    Ok(false) => {
-                        // 取消保存，恢复长截图界面
-                        self.show_windows()?;
-                        return Ok(());
-                    }
-
-                    Err(e) => {
-                        // 保存失败，恢复长截图界面
-                        self.show_windows()?;
-                        return Err(e);
-                    }
+                let saved = save_image_dialog(&image);
+                if !matches!(saved, Ok(true)) {
+                    self.show_windows()?;
+                    return saved.map(|_| ());
                 }
             }
 
@@ -536,7 +518,7 @@ impl Manager {
         let _ = self.overlay.hide();
     }
 
-    pub fn close(&self) {
+    fn close(&self) {
         self.timer.stop();
 
         // 断开通道后，工作线程结束当前帧并退出
@@ -590,7 +572,7 @@ fn place(sw: f32, sh: f32, area: [f32; 4], width: f32) -> Result<Layout> {
 
         return Ok(Layout {
             bar: [bx, 8.],
-            preview: [px, bottom, preview_width, preview_height],
+            preview: [px, preview_width, preview_height],
         });
     }
 
@@ -622,55 +604,23 @@ fn place(sw: f32, sh: f32, area: [f32; 4], width: f32) -> Result<Layout> {
 
     Ok(Layout {
         bar: [(right - width).clamp(0., sw - width), by],
-        preview: [px, bottom, pw, ph],
+        preview: [px, pw, ph],
     })
 }
 
-fn sample(
-    source: &Source,
-    samples: u32,
-    engine: &mut Option<Stitcher>,
-    horizontal: bool,
-) -> std::result::Result<(), ()> {
-    let frame = source.capture().map_err(|_| ())?;
-
-    if let Some(engine) = engine {
-        engine.push(frame).map_err(|_| ())?;
-    } else {
-        *engine = Some(Stitcher::new(frame, horizontal, samples).map_err(|_| ())?);
-    }
-
-    Ok(())
-}
-
-fn view(
-    engine: &mut Option<Stitcher>,
-    horizontal: bool,
-    running: bool,
-    error: &Option<()>,
-) -> View {
+fn view(engine: &mut Option<Stitcher>, horizontal: bool, running: bool, matched: bool) -> View {
     let mut v = View {
-        preview: None,
-        width: 0,
-        height: 0,
-        position: 0,
-        span: 0,
         horizontal,
         running,
-        matched: false,
+        matched,
+        ..View::default()
     };
-
-    if let Some(e) = engine.as_mut() {
-        v.horizontal = e.horizontal();
+    if let Some(e) = engine {
         (v.width, v.height) = e.dimensions();
         v.position = e.position();
         v.span = e.viewport_len();
-        v.matched = error.is_none() && e.matched();
-
-        // 仅在长图内容发生变化时生成缩略图
         v.preview = e.take_preview();
     }
-
     v
 }
 
@@ -696,12 +646,13 @@ fn worker(
         let _ = replies.send(Reply::Error);
         return;
     };
-    let (mut engine, mut horizontal, mut running) = (Some(first), false, true);
-    let mut error = None;
-    let _ = replies.send(Reply::View(view(&mut engine, horizontal, running, &error)));
+    let mut engine = Some(first);
+    let mut horizontal = false;
+    let mut running = true;
+    let mut matched = true;
+    let _ = replies.send(Reply::View(view(&mut engine, horizontal, running, matched)));
 
     let interval = Duration::from_millis(ms);
-    let sample = |engine: &mut Option<Stitcher>, axis| sample(&source, samples, engine, axis);
     let mut deadline = Instant::now() + Duration::from_millis(150);
 
     loop {
@@ -710,114 +661,74 @@ fn worker(
         } else {
             Duration::from_secs(60)
         };
-
         let command = commands.recv_timeout(wait);
         let started = Instant::now();
 
-        error = match command {
+        // 暂停时保留最后的匹配位置。切换方向先清空预览，下一周期再采集。
+        let sample_now = match command {
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
-
             Err(mpsc::RecvTimeoutError::Timeout) if !running => continue,
-
-            Err(mpsc::RecvTimeoutError::Timeout) => sample(&mut engine, horizontal).err(),
-
-            Ok(Command::Toggle) => {
-                running = !running;
-                if running {
-                    sample(&mut engine, horizontal).err() // 恢复采集，重新尝试匹配当前画面
-                } else {
-                    error // 停止采集，保留最后一次匹配状态及位置
-                }
-            }
-
             Ok(Command::Axis(axis)) => {
                 if axis == horizontal {
                     continue;
                 }
-
                 engine = None;
                 horizontal = axis;
                 running = true;
-                None
+                matched = false;
+                false
             }
-
-            // 清空已拼接长图，并从当前画面重新开始采集
             Ok(Command::Reset) => {
                 engine = None;
                 running = true;
-                sample(&mut engine, horizontal).err()
+                true
             }
-
-            Ok(Command::Crop(before)) => {
-                let capture_error = if running {
-                    sample(&mut engine, horizontal).err()
-                } else {
-                    error // 停止时使用已经冻结的位置
-                };
-
-                match capture_error {
-                    Some(e) => Some(e),
-                    None => engine.as_mut().and_then(|e| {
-                        if before {
-                            e.crop_before()
-                        } else {
-                            e.crop_after()
-                        }
-                        .err()
-                        .map(|_| ())
-                    }),
-                }
+            Ok(Command::Toggle) => {
+                running = !running;
+                running
             }
-
-            Ok(Command::Export(action)) => {
-                let final_failed = if running {
-                    error = sample(&mut engine, horizontal).err();
-
-                    error.is_some()
-                } else {
-                    false
-                };
-
-                running = false;
-
-                if replies
-                    .send(Reply::View(view(&mut engine, horizontal, running, &error)))
-                    .is_err()
-                {
-                    break;
-                }
-
-                // 避免无提示地导出缺少末帧的结果
-                // 停止后再次输出，则明确输出已经拼接成功的部分
-                if final_failed {
-                    if replies.send(Reply::Error).is_err() {
-                        break;
-                    }
-
-                    continue;
-                }
-
-                let reply = engine
-                    .as_ref()
-                    .map(|e| Reply::Export(action, e.image()))
-                    .unwrap_or_else(|| Reply::Error);
-
-                if replies.send(reply).is_err() {
-                    break;
-                }
-
-                continue;
+            Err(mpsc::RecvTimeoutError::Timeout) | Ok(Command::Crop(_) | Command::Export(_)) => {
+                running
             }
         };
 
-        // 将已经消耗的处理时间计入采集周期
-        deadline = started + interval;
+        if sample_now {
+            matched = source.capture().is_ok_and(|frame| {
+                if let Some(e) = &mut engine {
+                    e.push(frame).is_ok()
+                } else {
+                    engine = Stitcher::new(frame, horizontal, samples).ok();
+                    engine.is_some()
+                }
+            });
+        }
 
-        if replies
-            .send(Reply::View(view(&mut engine, horizontal, running, &error)))
-            .is_err()
+        if let Ok(Command::Crop(before)) = command
+            && matched
+            && let Some(e) = &mut engine
         {
+            e.crop(before);
+        }
+        if let Ok(Command::Export(_)) = command {
+            running = false;
+        }
+
+        // 处理时间计入采集周期，导出前先通知界面已暂停。
+        deadline = started + interval;
+        let state = view(&mut engine, horizontal, running, matched);
+        if replies.send(Reply::View(state)).is_err() {
             break;
+        }
+
+        if let Ok(Command::Export(action)) = command {
+            // 末帧失败时拒绝本次导出，暂停后重试可输出已拼接部分。
+            let reply = match &engine {
+                Some(e) if !sample_now || matched => Reply::Export(action, e.image()),
+                _ => Reply::Error,
+            };
+            if replies.send(reply).is_err() {
+                break;
+            }
         }
     }
 }
@@ -980,12 +891,9 @@ mod stitch {
         features: Features,
 
         horizontal: bool,
-        cross: u32,
-        length: u32,
         position: u32,
 
         last_shift: i32,
-        matched: bool,
         preview_dirty: bool,
     }
 
@@ -1002,30 +910,33 @@ mod stitch {
             let features = Features::new(&first, horizontal, samples);
             let line_hashes = features.lines.iter().map(|line| line.hash).collect();
 
-            let mut strips = VecDeque::new();
-            strips.push_back(first.clone());
-
             Ok(Self {
-                strips,
+                strips: VecDeque::from([first.clone()]),
                 line_hashes,
                 last: first,
                 features,
                 horizontal,
-                cross,
-                length: span,
                 position: 0,
                 last_shift: 0,
-                matched: true,
                 preview_dirty: true,
             })
         }
 
-        pub fn dimensions(&self) -> (u32, u32) {
+        fn length(&self) -> u32 {
+            self.line_hashes.len() as u32
+        }
+
+        fn size_for(&self, span: u32) -> (u32, u32) {
+            let cross = self.features.cross as u32;
             if self.horizontal {
-                (self.length, self.cross)
+                (span, cross)
             } else {
-                (self.cross, self.length)
+                (cross, span)
             }
+        }
+
+        pub fn dimensions(&self) -> (u32, u32) {
+            self.size_for(self.length())
         }
 
         pub fn position(&self) -> u32 {
@@ -1033,84 +944,36 @@ mod stitch {
         }
 
         pub fn viewport_len(&self) -> u32 {
-            dimensions(&self.last, self.horizontal).1
+            self.features.span as u32
         }
 
-        pub fn horizontal(&self) -> bool {
-            self.horizontal
-        }
-
-        pub fn matched(&self) -> bool {
-            self.matched
-        }
-
-        // 仅在复制、保存或贴图时合成完整原始图像
         pub fn image(&self) -> RgbaImage {
-            let (w, h) = self.dimensions();
-            let mut image = RgbaImage::new(w, h);
-
-            let mut offset = 0;
-
-            for strip in &self.strips {
-                let (x, y) = if self.horizontal {
-                    (offset, 0)
-                } else {
-                    (0, offset)
-                };
-
-                imageops::replace(&mut image, strip, i64::from(x), i64::from(y));
-
-                offset += dimensions(strip, self.horizontal).1;
-            }
-
-            image
+            self.window_at(0, self.length())
         }
 
-        // 从已有长图中提取指定范围，不合成完整长图
+        // 导出和重定位共用条带合成。负偏移由 replace 裁切，无需复制临时条带。
         fn window_at(&self, start: u32, span: u32) -> RgbaImage {
-            debug_assert!(start + span <= self.length);
-
-            let (w, h) = if self.horizontal {
-                (span, self.cross)
-            } else {
-                (self.cross, span)
-            };
-
-            let mut result = RgbaImage::new(w, h);
-
-            let end = start + span;
-            let mut offset = 0u32;
+            debug_assert!(start + span <= self.length());
+            let (w, h) = self.size_for(span);
+            let mut image = RgbaImage::new(w, h);
+            let mut offset = -i64::from(start);
 
             for strip in &self.strips {
-                let len = dimensions(strip, self.horizontal).1;
-
-                let strip_start = offset;
-                let strip_end = offset + len;
-
-                offset = strip_end;
-
-                // 跳过不相交的条带
-                if strip_end <= start {
-                    continue;
-                }
-
-                if strip_start >= end {
+                if offset >= i64::from(span) {
                     break;
                 }
-
-                let lo = start.max(strip_start);
-                let hi = end.min(strip_end);
-
-                let part = section(strip, lo - strip_start, hi - lo, self.horizontal);
-
-                let pos = lo - start;
-
-                let (x, y) = if self.horizontal { (pos, 0) } else { (0, pos) };
-
-                imageops::replace(&mut result, &part, i64::from(x), i64::from(y));
+                let next = offset + i64::from(dimensions(strip, self.horizontal).1);
+                if next > 0 {
+                    let (x, y) = if self.horizontal {
+                        (offset, 0)
+                    } else {
+                        (0, offset)
+                    };
+                    imageops::replace(&mut image, strip, x, y);
+                }
+                offset = next;
             }
-
-            result
+            image
         }
 
         // 在完整长图内搜索当前画面的绝对位置
@@ -1119,12 +982,8 @@ mod stitch {
 
             let span = current.span as u32;
 
-            if self.length < span {
-                return None;
-            }
-
             // 当前画面必须完整位于已有长图范围内
-            let max_start = (self.length - span) as usize;
+            let max_start = self.line_hashes.len().checked_sub(current.span)?;
 
             // 复用原有函数，提取当前画面中唯一的纹理行
             let unique = unique_lines(current);
@@ -1134,14 +993,9 @@ mod stitch {
 
             // 遍历完整长图的行哈希
             for (global_pos, hash) in self.line_hashes.iter().enumerate() {
-                let Some(&(local_pos, count)) = unique.get(hash) else {
+                let Some(&(local_pos, 1)) = unique.get(hash) else {
                     continue;
                 };
-
-                // 重复行容易产生错误匹配，不参与投票
-                if count != 1 {
-                    continue;
-                }
 
                 let Some(start) = global_pos.checked_sub(local_pos) else {
                     continue;
@@ -1152,74 +1006,35 @@ mod stitch {
                 }
             }
 
-            // 保留拥有足够投票数的位置
-            let mut ranked: Vec<(usize, u32)> = votes
+            // 达到票数门槛的候选过多时，重复内容会令定位不可靠。
+            let min_votes = MIN_VOTES.max(votes.iter().max()? / 2);
+            let starts: Vec<_> = votes
                 .into_iter()
                 .enumerate()
-                .filter(|&(_, n)| n >= MIN_VOTES)
+                .filter_map(|(i, n)| (n >= min_votes).then_some(i as u32))
+                .take(MAX_GLOBAL_CANDIDATES + 1)
                 .collect();
-
-            ranked.sort_unstable_by(|a, b| b.1.cmp(&a.1));
-
-            let &(_, best_votes) = ranked.first()?;
-
-            // 排除明显较弱的候选
-            let min_votes = MIN_VOTES.max(best_votes / 2);
-
-            ranked.retain(|&(_, n)| n >= min_votes);
-
-            // 大量相似位置意味着内容存在重复，
-            // 此时不应随意猜测一个位置
-            if ranked.len() > MAX_GLOBAL_CANDIDATES {
+            if starts.len() > MAX_GLOBAL_CANDIDATES {
                 return None;
             }
 
-            let mut verified = Vec::with_capacity(ranked.len());
-
-            // 仅对少数候选进行像素级验证
-            for (start, _) in ranked {
-                let image = self.window_at(start as u32, span);
-
+            best_match(starts.into_iter().map(|start| {
+                let image = self.window_at(start, span);
                 let reference = Features::new(&image, self.horizontal, current.samples);
-
-                let cost = verify(&reference, current, 0);
-
-                if cost.is_finite() {
-                    verified.push((start as u32, cost));
-                }
-            }
-
-            verified.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
-
-            let &(best, cost) = verified.first()?;
-
-            if cost > MAX_ERROR {
-                return None;
-            }
-
-            // 拒绝存在明显歧义的匹配
-            if let Some(&(_, second)) = verified.get(1) {
-                if second <= cost * 1.5 + 0.8 {
-                    return None;
-                }
-            }
-
-            Some(best)
+                (start, verify(&reference, current, 0))
+            }))
         }
 
         // ---------- 匹配与增量拼接 ----------
 
-        pub fn push(&mut self, frame: RgbaImage) -> Result<bool, &'static str> {
-            self.matched = false;
-
+        pub fn push(&mut self, frame: RgbaImage) -> Result<(), &'static str> {
             if frame.dimensions() != self.last.dimensions() {
                 return Err("选区像素尺寸已改变，请重新开始长截图");
             }
 
             // 静止画面直接跳过全部特征计算
             if frame == self.last {
-                self.matched = true;
-                return Ok(false);
+                return Ok(());
             }
 
             let features = Features::new(&frame, self.horizontal, self.features.samples);
@@ -1240,23 +1055,16 @@ mod stitch {
 
             let front = (-next).max(0) as u32;
 
-            let back = (next + i64::from(span) - i64::from(self.length)).max(0) as u32;
+            let back = (next + i64::from(span) - i64::from(self.length())).max(0) as u32;
 
-            let changed = front != 0 || back != 0;
-
-            if changed {
+            if front != 0 || back != 0 {
                 let new_length = self
-                    .length
+                    .length()
                     .checked_add(front)
                     .and_then(|n| n.checked_add(back))
                     .ok_or("长截图尺寸超出限制")?;
 
-                let (w, h) = if self.horizontal {
-                    (new_length, self.cross)
-                } else {
-                    (self.cross, new_length)
-                };
-
+                let (w, h) = self.size_for(new_length);
                 check_size(w, h)?;
 
                 // 只提取超出已有长图的部分
@@ -1267,8 +1075,7 @@ mod stitch {
                     for line in features.lines[..front as usize].iter().rev() {
                         self.line_hashes.push_front(line.hash);
                     }
-                }
-                if back != 0 {
+                } else {
                     self.strips
                         .push_back(section(&frame, span - back, back, self.horizontal));
                     // 向后扩展哈希索引
@@ -1279,101 +1086,56 @@ mod stitch {
                     );
                 }
 
-                self.length = new_length;
                 self.preview_dirty = true;
             }
 
             self.position = (next + i64::from(front)) as u32;
 
-            // 保留最近一次有效滚动距离用于预测
-            if let Some(shift) = local_shift {
-                if shift != 0 {
-                    self.last_shift = shift;
-                }
-            } else {
-                // 全局重定位后的跳跃距离不用于预测下一次滚动
-                self.last_shift = 0;
+            // 静止时保留预测，跨区域重定位时清零。
+            if local_shift != Some(0) {
+                self.last_shift = local_shift.unwrap_or(0);
             }
 
             self.last = frame;
             self.features = features;
-            self.matched = true;
-
-            Ok(changed)
+            Ok(())
         }
 
         // ---------- 裁剪 ----------
 
-        pub fn crop_before(&mut self) -> Result<bool, &'static str> {
-            if !self.matched {
-                return Err("当前画面尚未匹配，不能确定裁剪位置");
-            }
-
-            let cut = self.position;
-
-            if cut == 0 {
-                return Ok(false);
-            }
-
-            let mut remain = cut;
-
-            while remain != 0 {
-                let strip = self.strips.pop_front().unwrap();
-                let n = dimensions(&strip, self.horizontal).1;
-
-                if remain >= n {
-                    remain -= n;
-                } else {
-                    self.strips
-                        .push_front(section(&strip, remain, n - remain, self.horizontal));
-
-                    remain = 0;
-                }
-            }
-
-            drop(self.line_hashes.drain(..cut as usize));
-
-            self.length -= cut;
-            self.position = 0;
-            self.preview_dirty = true;
-
-            Ok(true)
-        }
-
-        pub fn crop_after(&mut self) -> Result<bool, &'static str> {
-            if !self.matched {
-                return Err("当前画面尚未匹配，不能确定裁剪位置");
-            }
-
+        pub fn crop(&mut self, before: bool) {
             let end = self.position + self.viewport_len();
-            let cut = self.length - end;
-
+            let cut = if before {
+                self.position
+            } else {
+                self.length() - end
+            };
             if cut == 0 {
-                return Ok(false);
+                return;
             }
 
+            // 从指定端移除整条带，最多只有边界条带需要重裁。
             let mut remain = cut;
-
-            while remain != 0 {
-                let strip = self.strips.pop_back().unwrap();
-                let n = dimensions(&strip, self.horizontal).1;
-
-                if remain >= n {
-                    remain -= n;
-                } else {
-                    self.strips
-                        .push_back(section(&strip, 0, n - remain, self.horizontal));
-
-                    remain = 0;
+            while remain > 0 {
+                let i = if before { 0 } else { self.strips.len() - 1 };
+                let strip = &mut self.strips[i];
+                let n = dimensions(strip, self.horizontal).1;
+                if remain < n {
+                    let start = if before { remain } else { 0 };
+                    *strip = section(strip, start, n - remain, self.horizontal);
+                    break;
                 }
+                self.strips.remove(i);
+                remain -= n;
             }
 
-            self.line_hashes.truncate(end as usize);
-
-            self.length = end;
+            if before {
+                self.line_hashes.drain(..cut as usize);
+                self.position = 0;
+            } else {
+                self.line_hashes.truncate(end as usize);
+            }
             self.preview_dirty = true;
-
-            Ok(true)
         }
 
         // ---------- 缩略图 ----------
@@ -1407,7 +1169,7 @@ mod stitch {
             // 直接从原始条带采样缩略图
             // 不需要先合成完整长图再执行 resize
             for v in 0..pspan {
-                let src_v = (u64::from(v) * u64::from(self.length) / u64::from(pspan)) as u32;
+                let src_v = (u64::from(v) * u64::from(self.length()) / u64::from(pspan)) as u32;
 
                 while src_v >= end {
                     strip = strips.next().unwrap();
@@ -1419,7 +1181,8 @@ mod stitch {
                 let local = src_v - start;
 
                 for u in 0..pcross {
-                    let src_u = (u64::from(u) * u64::from(self.cross) / u64::from(pcross)) as u32;
+                    let src_u =
+                        (u64::from(u) * self.features.cross as u64 / u64::from(pcross)) as u32;
 
                     if self.horizontal {
                         preview.put_pixel(v, u, *strip.get_pixel(local, src_u));
@@ -1459,47 +1222,39 @@ mod stitch {
 
         let mut votes = vec![0u32; (reach * 2 + 1) as usize];
 
-        for (hash, &(new_pos, new_count)) in &b {
-            if new_count != 1 {
-                continue;
-            }
-
-            let Some(&(old_pos, old_count)) = a.get(hash) else {
-                continue;
-            };
-
-            if old_count != 1 {
-                continue;
-            }
-
-            let shift = old_pos as i32 - new_pos as i32;
-
-            if shift.abs() <= reach {
-                votes[(shift + reach) as usize] += 1;
+        for (hash, (new_pos, count)) in b {
+            if count == 1
+                && let Some(&(old_pos, 1)) = a.get(&hash)
+            {
+                let shift = old_pos as i32 - new_pos as i32;
+                if shift.abs() <= reach {
+                    votes[(shift + reach) as usize] += 1;
+                }
             }
         }
 
         votes
     }
 
-    // ---------- 一维特征粗匹配 ----------
-
-    fn coarse_score(old: &Features, new: &Features, shift: i32) -> f32 {
-        let overlap = old.span as u32 - shift.unsigned_abs();
-
+    // 粗匹配和像素复核都跳过重叠区域两端各两行。
+    fn sample_rows(span: usize, shift: i32, limit: u32) -> impl Iterator<Item = (usize, usize)> {
+        let inner = span as u32 - shift.unsigned_abs() - 4;
+        let rows = inner.min(limit);
         let a0 = shift.max(0) as usize;
         let b0 = (-shift).max(0) as usize;
+        (0..rows).map(move |j| {
+            let v = (2 + j * inner / rows) as usize;
+            (a0 + v, b0 + v)
+        })
+    }
 
-        let rows = (overlap - 4).min(new.samples);
-
+    fn coarse_score(old: &Features, new: &Features, shift: i32) -> f32 {
         let mut error = 0u32;
         let mut count = 0u32;
 
-        for j in 0..rows {
-            let v = (2 + j * (overlap - 4) / rows) as usize;
-
-            let a = &old.lines[a0 + v];
-            let b = &new.lines[b0 + v];
+        for (i, j) in sample_rows(old.span, shift, new.samples) {
+            let a = &old.lines[i];
+            let b = &new.lines[j];
 
             if !a.textured && !b.textured {
                 continue;
@@ -1521,23 +1276,15 @@ mod stitch {
     // ---------- 像素级复核 ----------
 
     fn verify(old: &Features, new: &Features, shift: i32) -> f32 {
-        let overlap = old.span as u32 - shift.unsigned_abs();
         let cross = old.cross as u32;
-
-        let a0 = shift.max(0) as usize;
-        let b0 = (-shift).max(0) as usize;
-
-        let rows = (overlap - 4).min(new.samples * 3);
         let cols = (cross - 4).min(new.samples * 2);
 
         let mut error = 0u32;
         let mut count = 0u32;
 
-        for j in 0..rows {
-            let v = (2 + j * (overlap - 4) / rows) as usize;
-
-            let arow = (a0 + v) * old.cross;
-            let brow = (b0 + v) * new.cross;
+        for (a, b) in sample_rows(old.span, shift, new.samples * 3) {
+            let arow = a * old.cross;
+            let brow = b * new.cross;
 
             for i in 0..cols {
                 let u = (2 + i * (cross - 4) / cols) as usize;
@@ -1639,31 +1386,26 @@ mod stitch {
         candidates.sort_unstable();
         candidates.dedup();
 
-        let mut verified: Vec<(i32, f32)> = candidates
-            .into_iter()
-            .map(|d| (d, verify(old, new, d)))
-            .filter(|(_, cost)| cost.is_finite())
-            .collect();
+        best_match(candidates.into_iter().map(|d| (d, verify(old, new, d))))
+    }
 
-        verified.sort_unstable_by(|a, b| {
-            a.1.total_cmp(&b.1)
-                .then_with(|| (a.0 - predicted).abs().cmp(&(b.0 - predicted).abs()))
-        });
-
-        let &(best, cost) = verified.first()?;
-
-        if cost > MAX_ERROR {
-            return None;
-        }
-
-        // 候选存在明显歧义时拒绝拼接
-        if let Some(&(_, second)) = verified.get(1) {
-            if second <= cost * 1.5 + 0.8 {
-                return None;
+    // 相邻帧位移和全局位置使用相同的误差与歧义阈值，只需保留最低的两个分数。
+    fn best_match<T>(scores: impl Iterator<Item = (T, f32)>) -> Option<T> {
+        let mut best = None;
+        let (mut first, mut second) = (f32::INFINITY, f32::INFINITY);
+        for (candidate, cost) in scores {
+            if cost < first {
+                second = first;
+                first = cost;
+                best = Some(candidate);
+            } else {
+                second = second.min(cost);
             }
         }
-
-        Some(best)
+        if first > MAX_ERROR || second <= first * 1.5 + 0.8 {
+            return None;
+        }
+        best
     }
 
     // ---------- 通用图像操作 ----------
@@ -1689,6 +1431,45 @@ mod stitch {
             Err("已达到长截图大小限制，请先复制、保存或贴图")
         } else {
             Ok(())
+        }
+    }
+
+    #[test]
+    fn matching_requires_a_clear_winner() {
+        let pick = |costs: &[f32]| best_match(costs.iter().copied().enumerate());
+        assert_eq!(pick(&[f32::INFINITY, MAX_ERROR]), Some(1));
+        assert_eq!(pick(&[MAX_ERROR + 0.1]), None);
+        assert_eq!(pick(&[1., 1.]), None);
+        assert_eq!(pick(&[1., 2.3]), None);
+        assert_eq!(pick(&[2.4, 1., 3.]), Some(1));
+    }
+
+    #[test]
+    fn scroll_relocate_and_crop_on_both_axes() {
+        let page = RgbaImage::from_fn(240, 240, |x, y| {
+            xcap::image::Rgba([(x * y) as u8, (17 * x + 13 * y) as u8, y as u8, 255])
+        });
+        for horizontal in [false, true] {
+            let frame = |start| section(&page, start, 96, horizontal);
+            let mut s = Stitcher::new(frame(48), horizontal, 32).unwrap();
+            // 从末尾跳回首帧时没有相邻重叠，必须依靠全局定位。
+            for start in [96, 144, 48, 0] {
+                s.push(frame(start)).unwrap();
+            }
+            assert_eq!(s.image(), page);
+            assert_eq!(s.take_preview().unwrap(), page);
+
+            s.push(frame(24)).unwrap();
+            assert!(s.take_preview().is_none());
+            s.crop(true);
+            assert_eq!(s.position(), 0);
+            assert_eq!(s.image(), section(&page, 24, 216, horizontal));
+            s.crop(false);
+            assert_eq!(s.image(), frame(24));
+            assert_eq!(s.take_preview().unwrap(), frame(24));
+            s.crop(true);
+            s.crop(false);
+            assert!(s.take_preview().is_none());
         }
     }
 }

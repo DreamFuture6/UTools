@@ -109,15 +109,11 @@ impl Config {
         for list in
             std::iter::once(&mut self.global).chain(self.groups.iter_mut().map(|g| &mut g.actions))
         {
-            for i in 0..list.len() {
-                let action = &list[i];
+            for action in list {
                 if action.name.trim().is_empty() || !SIGNS.iter().any(|s| s.0 == action.sign) {
                     return Err("请填写名称并选择内置手势".into());
                 }
-                if action.enabled && list[..i].iter().any(|a| a.enabled && a.sign == action.sign) {
-                    return Err(format!("手势 {} 已绑定其他启用的动作", action.sign).into());
-                }
-                validate_commands(&mut list[i].commands)?;
+                validate_commands(&mut action.commands)?;
             }
         }
         Ok(())
@@ -128,12 +124,12 @@ impl Config {
 pub const OPS: &[(&str, &str, &str)] = &[
     ("SendKeys", "发送快捷键", "Ctrl+C"),
     ("Window", "窗口操作", "Maximize"),
+    ("Delay", "等待毫秒", "200"),
+    ("Internal", "应用操作", "Capture"),
+    ("System", "电脑系统", "VolumeUp"),
     ("Execute", "打开程序", "calc.exe"),
     ("OpenUrl", "打开网址", ""),
     ("Text", "输入文字", ""),
-    ("Delay", "等待毫秒", "200"),
-    ("Screenshot", "截图工具", "Capture"),
-    ("Internal", "应用操作", "Settings"),
 ];
 
 pub fn choices(op: &str) -> &'static [(&'static str, &'static str)] {
@@ -143,15 +139,28 @@ pub fn choices(op: &str) -> &'static [(&'static str, &'static str)] {
             ("Minimize", "最小化"),
             ("Restore", "还原"),
             ("Close", "关闭"),
+            ("Pin", "置顶"),
             ("Top", "切换置顶"),
             ("TaskView", "任务视图"),
             ("Switch", "切换窗口"),
         ],
-        "Screenshot" => &[("Capture", "截图"), ("OCR", "文字识别")],
+        "System" => &[
+            ("VolumeUp", "音量加"),
+            ("VolumeDown", "音量减"),
+            ("Mute", "静音切换"),
+            ("BrightnessUp", "亮度加"),
+            ("BrightnessDown", "亮度减"),
+            ("Lock", "锁定"),
+            ("Sleep", "睡眠"),
+            ("Shutdown", "关机"),
+            ("Restart", "重启"),
+        ],
         "Internal" => &[
-            ("Settings", "打开配置"),
+            ("Capture", "截图"),
+            ("OCR", "文字识别"),
             ("Reopen", "恢复上次关闭的贴图"),
             ("CloseAll", "关闭所有贴图"),
+            ("Settings", "打开配置"),
             ("Exit", "退出程序"),
         ],
         _ => &[],
@@ -202,6 +211,12 @@ pub fn validate_commands(commands: &mut Commands) -> Result<()> {
         };
         if arg.is_empty() || !rest.is_empty() && (op != "Execute" || rest.len() != 1) {
             return Err(format!("第 {n} 条的参数数量或内容无效").into());
+        }
+        if op == "Screenshot" && matches!(arg.as_str(), "Capture" | "OCR") {
+            *op = "Internal".into();
+        }
+        if op == "System" && arg == "Hibernate" {
+            *arg = "Sleep".into();
         }
         let options = choices(op);
         if !options.is_empty() && !options.iter().any(|p| p.0 == arg) {
@@ -329,19 +344,27 @@ mod tests {
             r#"[["SendKeys"]]"#,
             r#"[["SendKeys","Ctrl+?"]]"#,
             r#"[["Window","bad"]]"#,
+            r#"[["System","bad"]]"#,
             r#"[["OpenUrl","calc.exe"]]"#,
             r#"[["OpenUrl","https://"]]"#,
             r#"[["OpenUrl","https://example.com","arg"]]"#,
         ] {
             assert!(parse(raw).is_err(), "{raw}");
         }
-        let steps =
-            parse(r#"[["SendKeys","Ctrl+C"],["Delay",120],["SendKeys","Ctrl+V"]]"#).unwrap();
+        let steps = parse(
+            r#"[["SendKeys","Ctrl+C"],["Delay",120],["SendKeys","Ctrl+V"],
+                ["Window","Switch"],["Window","Pin"],["Screenshot","OCR"],["System","Hibernate"]]"#,
+        )
+        .unwrap();
         assert_eq!(steps[1][1], "120");
+        assert_eq!(steps[5], ["Internal", "OCR"]);
+        assert_eq!(steps[6], ["System", "Sleep"]);
         assert_eq!(keys("Ctrl+PgDn"), Some(vec![17, 34]));
         assert_eq!(keys("Win+Tab"), Some(vec![0x5b, 9]));
         assert_eq!(keys("Alt+Tab"), Some(vec![0x12, 9]));
-        assert!(parse(r#"[["Window","Switch"]]"#).is_ok());
+        for (name, _) in choices("System") {
+            assert!(validate_commands(&mut vec![vec!["System".into(), name.to_string()]]).is_ok());
+        }
     }
 
     #[test]

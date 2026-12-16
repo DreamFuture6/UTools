@@ -16,12 +16,16 @@ use utils::notify;
 
 mod annotation;
 mod capture;
+#[cfg(windows)]
+mod http;
 mod mouse;
 mod ocr;
 mod pin;
 mod scroll;
 mod scroll_native;
 mod settings;
+#[cfg(windows)]
+mod update;
 mod utils;
 
 #[cfg(target_os = "windows")]
@@ -34,6 +38,13 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 slint::include_modules!();
 
 fn main() -> Result<()> {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--ocr-worker")
+    {
+        return ocr::worker();
+    }
+
     // Windows 通知会复用缓存的 WinRT 工厂，主线程在退出时再统一释放。
     #[cfg(target_os = "windows")]
     let _runtime = utils::WinRt::new(windows::Win32::System::WinRT::RO_INIT_SINGLETHREADED)?;
@@ -72,6 +83,8 @@ fn main() -> Result<()> {
         let _ = slint::quit_event_loop();
     });
     tray.show()?;
+    #[cfg(windows)]
+    slint::Timer::single_shot(std::time::Duration::ZERO, update::init);
 
     let result = slint::run_event_loop_until_quit();
 
@@ -81,7 +94,14 @@ fn main() -> Result<()> {
     pins.close_all()?; // 正常退出时把当前贴图依次关闭并保存
 
     result?;
-
+    #[cfg(windows)]
+    {
+        drop(_instance_lock);
+        if let Err(e) = update::restart() {
+            notify("更新失败", &e.to_string());
+            return Err(e);
+        }
+    }
     Ok(())
 }
 

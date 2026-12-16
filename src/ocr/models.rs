@@ -31,118 +31,35 @@ pub(super) fn installed(dir: &Path) -> bool {
 
 #[cfg(windows)]
 fn download(dir: &Path, mut progress: impl FnMut(i32)) -> Result<()> {
-    use std::{
-        ffi::c_void,
-        io::Write,
-        ptr::{null, null_mut},
-    };
-    use windows::{
-        Win32::Networking::WinHttp::*,
-        core::{Error, HSTRING, w},
-    };
-
-    struct Handle(*mut c_void);
-    impl Handle {
-        fn new(p: *mut c_void) -> Result<Self> {
-            if p.is_null() {
-                return Err(Error::from_thread().into());
-            }
-            Ok(Self(p))
-        }
-    }
-    impl Drop for Handle {
-        fn drop(&mut self) {
-            unsafe {
-                let _ = WinHttpCloseHandle(self.0);
-            }
-        }
-    }
-
-    let session = unsafe {
-        Handle::new(WinHttpOpen(
-            w!("UTools"),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            None,
-            None,
-            0,
-        ))?
-    };
-    let server = unsafe {
-        WinHttpSetTimeouts(session.0, 10000, 15000, 15000, 30000)?;
-        Handle::new(WinHttpConnect(
-            session.0,
-            w!("raw.githubusercontent.com"),
-            443,
-            0,
-        ))?
-    };
+    use std::io::Write;
     fs::create_dir_all(dir.join("small"))?;
     let total: u64 = FILES.iter().map(|f| f.1).sum();
     let mut done = 0;
     let mut last = 0;
-    let mut buf = [0u8; 65536];
     for (name, size) in FILES {
         let path = dir.join(name);
         if complete(&path, size) {
             done += size;
             continue;
         }
-        let url = HSTRING::from(format!(
+        let url = format!(
             "/DreamFuture6/UTools/dfcf9c85598d568d4257f840cfd84f5df5011b4e/assets/ocr/{name}"
-        ));
-        let request = unsafe {
-            let req = Handle::new(WinHttpOpenRequest(
-                server.0,
-                w!("GET"),
-                &url,
-                None,
-                None,
-                null(),
-                WINHTTP_FLAG_SECURE,
-            ))?;
-            WinHttpSendRequest(req.0, None, None, 0, 0, 0)?;
-            WinHttpReceiveResponse(req.0, null_mut())?;
-            let mut status = 0u32;
-            let mut len = 4;
-            WinHttpQueryHeaders(
-                req.0,
-                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                None,
-                Some((&raw mut status).cast()),
-                &mut len,
-                null_mut(),
-            )?;
-            if status != 200 {
-                return Err(format!("{name}：HTTP {status}").into());
-            }
-            req
-        };
+        );
         let mut file = tempfile::Builder::new().suffix(".part").tempfile_in(dir)?;
-        let mut received = 0;
-        loop {
-            let mut n = 0;
-            unsafe {
-                WinHttpReadData(request.0, buf.as_mut_ptr().cast(), buf.len() as u32, &mut n)?;
-            }
-            if n == 0 {
-                break;
-            }
-            received += u64::from(n);
-            if received > size {
-                break;
-            }
-            file.write_all(&buf[..n as usize])?;
-            let percent = ((done + received) * 100 / total).min(99) as i32;
+        let received = crate::http::get("raw.githubusercontent.com", &url, size, |data| {
+            file.write_all(data)?;
+            done += data.len() as u64;
+            let percent = (done * 100 / total).min(99) as i32;
             if percent > last {
                 progress(percent);
                 last = percent;
             }
-        }
+            Ok(())
+        })?;
         if received != size {
             return Err(format!("{name} 文件大小不符，请重新下载").into());
         }
         file.persist(path)?;
-        done += size;
     }
     Ok(())
 }
@@ -231,19 +148,23 @@ fn start() {
     }
 }
 
-fn ask(text: &str) -> bool {
-    rfd::MessageDialog::new()
-        .set_title("OCR 识别模型")
-        .set_description(text)
-        .set_buttons(rfd::MessageButtons::YesNo)
-        .show()
-        == rfd::MessageDialogResult::Yes
+fn ask(parent: Option<&Settings>, action: impl FnOnce() + 'static) {
+    crate::settings::prompt(
+        parent,
+        "OCR 识别模型",
+        "下载约 30.65 MB 的模型后即可离线识别文字。现在下载吗？",
+        "下载模型",
+        false,
+        action,
+    );
 }
 
-pub(super) fn confirm() -> bool {
-    ready()
-        || TRANSFER.with_borrow(|t| t.percent.is_some())
-        || ask("文字识别需要下载约 30.65 MB 的模型，之后可离线使用。现在下载并继续识别吗？")
+pub(super) fn confirm(action: impl FnOnce() + 'static) {
+    if ready() || TRANSFER.with_borrow(|t| t.percent.is_some()) {
+        action();
+    } else {
+        ask(None, action);
+    }
 }
 
 pub(super) fn submit(ui: &OcrWindow, image: RgbaImage) {
@@ -274,15 +195,25 @@ fn remove(dir: &Path) -> Result<()> {
 pub fn bind(ui: &Settings) {
     TRANSFER.with_borrow_mut(|t| t.settings = ui.as_weak());
     ui.on_refresh_model(refresh);
-    ui.on_manage_model(|| {
+    let weak = ui.as_weak();
+    ui.on_manage_model(move || {
+        let ui = weak.upgrade();
         if !ready() {
-            start();
-        } else if ask("删除本地 OCR 模型？下次使用文字识别时需要重新下载。")
-        {
-            if let Err(e) = directory().and_then(|dir| remove(&dir)) {
-                notify("删除 OCR 模型失败", &e.to_string());
-            }
-            refresh();
+            ask(ui.as_ref(), start);
+        } else {
+            crate::settings::prompt(
+                ui.as_ref(),
+                "OCR 识别模型",
+                "删除本地 OCR 模型？下次使用文字识别时需要重新下载。",
+                "删除模型",
+                true,
+                || {
+                    if let Err(e) = directory().and_then(|dir| remove(&dir)) {
+                        notify("删除 OCR 模型失败", &e.to_string());
+                    }
+                    refresh();
+                },
+            );
         }
     });
 }

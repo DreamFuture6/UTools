@@ -24,10 +24,24 @@ export component OcrWindow inherits Window {
     in property <string> status: "正在识别…";
     out property <length> toolbar-width <=> bar.width;
     out property <length> toolbar-space: bar.height + 6px;
-    callback copy-all([OcrLine]) -> bool;
+    property <bool> show-text;
+    callback copy-text([OcrLine], float, float, float, float) -> bool;
+    property <float> x0;
+    property <float> y0;
+    property <float> x1;
+    property <float> y1;
+    property <bool> selecting: x0 != x1 && y0 != y1;
+    property <float> left: min(x0, x1);
+    property <float> top: min(y0, y1);
+    property <float> right: max(x0, x1);
+    property <float> bottom: max(y0, y1);
 
     keys := FocusScope {
         capture-key-pressed(event) => {
+            if root.selecting && root.lines.length > 0 && event.modifiers.control && (event.text == "c" || event.text == "C") {
+                root.copy-text(root.lines, root.left, root.top, root.right, root.bottom);
+                return accept;
+            }
             if event.text == Key.Escape {
                 root.close();
                 return accept;
@@ -40,15 +54,48 @@ export component OcrWindow inherits Window {
             border-color: Theme.region-border;
             clip: true;
 
+            // 从空白处起拖可跨行框选，在文字上起拖仍可精确选择字符。
+            select-area := TouchArea {
+                pointer-event(e) => {
+                    if e.button == PointerEventButton.left && e.kind == PointerEventKind.down {
+                        keys.focus();
+                        root.x0 = self.mouse-x / parent.width;
+                        root.y0 = self.mouse-y / parent.height;
+                        root.x1 = root.x0;
+                        root.y1 = root.y0;
+                    }
+                }
+                moved => {
+                    if self.pressed {
+                        root.x1 = self.mouse-x / parent.width;
+                        root.y1 = self.mouse-y / parent.height;
+                    }
+                }
+            }
+
+            if root.selecting && select-area.pressed: Rectangle {
+                x: root.left * parent.width;
+                y: root.top * parent.height;
+                width: (root.right - root.left) * parent.width;
+                height: (root.bottom - root.top) * parent.height;
+                border-width: 1px;
+                border-color: Theme.accent;
+                background: Theme.button-checked;
+            }
+
             for line in root.lines: Rectangle {
+                property <bool> marked: root.selecting && line.x < root.right && line.x + line.width > root.left
+                    && line.y < root.bottom && line.y + line.height > root.top;
                 x: line.x * parent.width;
                 y: line.y * parent.height;
                 width: line.width * parent.width;
                 height: line.height * parent.height;
-                background: Theme.background;
+                background: self.marked ? Theme.accent : root.show-text ? Theme.background : transparent;
                 clip: true;
 
-                // 以实际字宽适配识别框，保留原文的选择和复制能力。
+                // 按同一字体的实测宽高缩放，剩余宽度均摊到字符间。
+                property <float> fit: min((self.height / max(1px, meter.preferred-height)), (self.width - 2px) / max(1px, meter.preferred-width));
+
                 meter := ToolText {
                     visible: false;
                     font-size: 16px;
@@ -56,17 +103,22 @@ export component OcrWindow inherits Window {
                 }
 
                 TextInput {
-                    width: 100%;
+                    // 排版引擎在末尾也计入字距，将最后一份留在裁剪框外。
+                    x: 0px;
+                    width: parent.width + self.letter-spacing;
                     height: 100%;
                     text: line.text;
                     read-only: true;
                     single-line: true;
-                    color: Theme.foreground;
+                    changed has-focus => { if self.has-focus { root.x1 = root.x0; } }
+                    color: parent.marked ? Theme.accent-foreground : root.show-text ? Theme.foreground : transparent;
                     selection-background-color: Theme.accent;
                     selection-foreground-color: Theme.accent-foreground;
                     horizontal-alignment: center;
                     vertical-alignment: center;
-                    font-size: max(1px, min(parent.height * 0.8, meter.font-size * ((parent.width - 2px) / max(1px, meter.preferred-width))));
+                    font-family: meter.font-family;
+                    font-size: max(1px, meter.font-size * parent.fit);
+                    letter-spacing: line.text.character-count > 1 ? max(0px, (parent.width - 2px - meter.preferred-width * parent.fit) / (line.text.character-count - 1)) : 0px;
                 }
             }
         }
@@ -84,9 +136,20 @@ export component OcrWindow inherits Window {
             }
 
             if root.lines.length > 0: ToolButton {
-                tip: "复制全部";
+                tip: root.show-text ? "隐藏识别文字" : "显示识别文字";
+                checked: root.show-text;
+                commands: root.show-text
+                    ? "M3 3 L21 21 M9 5.5 Q16 3 22 12 Q21 14 18 16 M15 18 Q7 21 2 12 Q3 9 6 7 M9 9 A4 4 0 0 0 15 15"
+                    : "M2 12 Q12 -2 22 12 Q12 26 2 12 Z M15.5 12 A3.5 3.5 0 1 1 8.5 12 A3.5 3.5 0 1 1 15.5 12 Z";
+                clicked => { root.show-text = !root.show-text; }
+            }
+
+            if root.lines.length > 0: ToolButton {
+                tip: root.selecting ? "复制选中行" : "复制全部";
                 commands: "M8 8 H21 V21 H8 Z M8 16 H3 V3 H16 V8";
-                clicked => { if root.copy-all(root.lines) { root.close(); } }
+                clicked => {
+                    if root.selecting ? root.copy-text(root.lines, root.left, root.top, root.right, root.bottom) : root.copy-text(root.lines, 0, 0, 1, 1) { root.close(); }
+                }
             }
 
             ToolButton {

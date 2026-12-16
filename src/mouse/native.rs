@@ -148,7 +148,8 @@ fn title(hwnd: HWND) -> String {
 pub fn windows() -> Vec<(String, String)> {
     unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> i32 {
         unsafe {
-            if IsWindowVisible(hwnd) != 0
+            if GetPropW(hwnd, w!("UTools.Pin")).is_null()
+                && IsWindowVisible(hwnd) != 0
                 && GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW == 0
                 && let Some(exe) = program(hwnd)
             {
@@ -169,17 +170,19 @@ pub fn windows() -> Vec<(String, String)> {
     rows
 }
 
+fn window_class(hwnd: HWND) -> String {
+    let mut class = [0; 64];
+    let n = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) };
+    String::from_utf16_lossy(&class[..n as usize])
+}
+
 fn fullscreen(hwnd: HWND, screen: RECT) -> bool {
     unsafe {
-        if hwnd.is_null() || hwnd == GetShellWindow() || hwnd == GetDesktopWindow() {
-            return false;
-        }
-        let mut class = [0; 64];
-        let n = GetClassNameW(hwnd, class.as_mut_ptr(), 64);
-        if matches!(
-            String::from_utf16_lossy(&class[..n as usize]).as_str(),
-            "WorkerW" | "Progman"
-        ) {
+        if hwnd.is_null()
+            || hwnd == GetShellWindow()
+            || hwnd == GetDesktopWindow()
+            || matches!(window_class(hwnd).as_str(), "WorkerW" | "Progman")
+        {
             return false;
         }
         let mut bounds = RECT::default();
@@ -214,6 +217,9 @@ impl Stroke {
     fn begin(pt: POINT, config: Arc<Config>) -> Option<Self> {
         unsafe {
             let target = GetAncestor(WindowFromPoint(pt), GA_ROOT);
+            if !GetPropW(target, w!("UTools.Pin")).is_null() {
+                return None;
+            }
             let exe = program(target)?;
             let caption = if config.excluded.iter().any(|r| r.contains('|')) {
                 title(target)
@@ -471,10 +477,181 @@ fn send(arg: &str, text: bool) -> bool {
     n != 0 && unsafe { SendInput(n, events.as_ptr(), size_of::<INPUT>() as i32) == n }
 }
 
+fn sleep_pc() -> Result<()> {
+    use windows_sys::Win32::{Security::*, System::Power::SetSuspendState};
+    unsafe {
+        let mut token = null_mut();
+        if OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut token,
+        ) == 0
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let mut privilege = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            ..Default::default()
+        };
+        let mut previous = TOKEN_PRIVILEGES::default();
+        privilege.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        let mut len = 0;
+        let ready =
+            LookupPrivilegeValueW(null(), SE_SHUTDOWN_NAME, &mut privilege.Privileges[0].Luid) != 0
+                && AdjustTokenPrivileges(
+                    token,
+                    0,
+                    &privilege,
+                    size_of::<TOKEN_PRIVILEGES>() as u32,
+                    &mut previous,
+                    &mut len,
+                ) != 0
+                && GetLastError() == ERROR_SUCCESS;
+        let ok = ready && SetSuspendState(false, false, false);
+        let error = std::io::Error::last_os_error();
+        if ready {
+            AdjustTokenPrivileges(token, 0, &previous, 0, null_mut(), null_mut());
+        }
+        CloseHandle(token);
+        if !ok {
+            return Err(error.into());
+        }
+    }
+    Ok(())
+}
+
+fn system(arg: &str, hwnd: HWND) -> Result<()> {
+    use std::{os::windows::process::CommandExt, process::Command};
+    use windows_sys::Win32::System::Shutdown::LockWorkStation;
+    let key = match arg {
+        "VolumeUp" => VK_VOLUME_UP,
+        "VolumeDown" => VK_VOLUME_DOWN,
+        "Mute" => VK_VOLUME_MUTE,
+        "Sleep" => return sleep_pc(),
+        "Lock" => {
+            return if unsafe { LockWorkStation() } != 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error().into())
+            };
+        }
+        "BrightnessUp" | "BrightnessDown" => {
+            let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) } as isize;
+            let up = arg == "BrightnessUp";
+            thread::Builder::new().spawn(move || {
+                if !brightness(monitor as HMONITOR, up) {
+                    notify("亮度调节失败", "请检查显示器是否支持亮度控制及 DDC/CI");
+                }
+            })?;
+            return Ok(());
+        }
+        _ => {
+            let args: &[&str] = match arg {
+                "Shutdown" => &["/s", "/t", "0"],
+                "Restart" => &["/r", "/t", "0"],
+                _ => return Err("未知系统操作".into()),
+            };
+            let status = Command::new("shutdown.exe")
+                .args(args)
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()?;
+            return if status.success() {
+                Ok(())
+            } else {
+                Err("无法执行电源操作".into())
+            };
+        }
+    };
+    let events = [
+        keyboard(key, KEYEVENTF_EXTENDEDKEY),
+        keyboard(key, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP),
+    ];
+    if unsafe { SendInput(2, events.as_ptr(), size_of::<INPUT>() as i32) } != 2 {
+        return Err("无法调整音量".into());
+    }
+    Ok(())
+}
+
+fn brightness(monitor: HMONITOR, up: bool) -> bool {
+    use std::{os::windows::process::CommandExt, process::Command};
+    use windows_sys::Win32::Devices::Display::*;
+    unsafe {
+        let mut count = 0;
+        if GetNumberOfPhysicalMonitorsFromHMONITOR(monitor, &mut count) != 0 && count > 0 {
+            let mut list = vec![PHYSICAL_MONITOR::default(); count as usize];
+            if GetPhysicalMonitorsFromHMONITOR(monitor, count, list.as_mut_ptr()) != 0 {
+                let ok = list.iter().any(|m| {
+                    let (mut min, mut cur, mut max) = (0, 0, 0);
+                    let h = m.hPhysicalMonitor;
+                    if GetMonitorBrightness(h, &mut min, &mut cur, &mut max) == 0 || max <= min {
+                        return false;
+                    }
+                    let step = (max - min).div_ceil(10);
+                    SetMonitorBrightness(
+                        h,
+                        if up {
+                            cur.saturating_add(step).min(max)
+                        } else {
+                            cur.saturating_sub(step).max(min)
+                        },
+                    ) != 0
+                });
+                DestroyPhysicalMonitors(count, list.as_ptr());
+                if ok {
+                    return true;
+                }
+            }
+        }
+    }
+    // 内置屏幕通常只提供 WMI 亮度接口。
+    let delta = if up { 10 } else { -10 };
+    Command::new("powershell.exe").creation_flags(CREATE_NO_WINDOW)
+        .args(["-NoProfile", "-NonInteractive", "-Command"])
+        .arg(format!(r#"$ErrorActionPreference='Stop'; $b=Get-WmiObject -Namespace root\wmi -Class WmiMonitorBrightness -Filter 'Active=true'; if (!$b) {{exit 1}}; $m=Get-WmiObject -Namespace root\wmi -Class WmiMonitorBrightnessMethods -Filter 'Active=true'; exit $m.WmiSetBrightness(0,[Math]::Min(100,[Math]::Max(0,[int]$b.CurrentBrightness+({delta})))).ReturnValue"#))
+        .status().is_ok_and(|s| s.success())
+}
+
+fn is_app_window(exe: &str, class: &str) -> bool {
+    // 资源管理器也承载桌面、任务栏和托盘弹层，只允许操作文件夹窗口。
+    if exe.eq_ignore_ascii_case("explorer.exe") {
+        return matches!(class, "CabinetWClass" | "ExploreWClass");
+    }
+    if matches!(
+        class,
+        "#32768" | "tooltips_class32" | "Xaml_WindowedPopupClass"
+    ) {
+        return false;
+    }
+    ![
+        "StartMenuExperienceHost.exe",
+        "ShellExperienceHost.exe",
+        "ShellHost.exe",
+        "SearchHost.exe",
+        "SearchApp.exe",
+        "SearchUI.exe",
+        "TextInputHost.exe",
+        "Widgets.exe",
+    ]
+    .iter()
+    .any(|name| exe.eq_ignore_ascii_case(name))
+}
+
+fn can_manage_window(hwnd: HWND) -> bool {
+    unsafe {
+        IsWindowVisible(hwnd) != 0
+            && hwnd != GetShellWindow()
+            && hwnd != GetDesktopWindow()
+            && program(hwnd).is_some_and(|exe| is_app_window(&exe, &window_class(hwnd)))
+    }
+}
+
 fn execute(tray: AppTray, target: isize, mut commands: std::vec::IntoIter<Vec<String>>) {
     #[allow(unused_imports)]
     use slint::ComponentHandle;
     let hwnd = target as HWND;
+    if unsafe { !GetPropW(hwnd, w!("UTools.Pin")).is_null() } {
+        return;
+    }
     while let Some(row) = commands.next() {
         let arg = row[1].as_str();
         unsafe {
@@ -502,12 +679,16 @@ fn execute(tray: AppTray, target: isize, mut commands: std::vec::IntoIter<Vec<St
                         return;
                     }
                 }
-                "Window" if IsWindow(hwnd) != 0 => match arg {
-                    "Top" => {
+                "Window" if can_manage_window(hwnd) => match arg {
+                    "Pin" | "Top" => {
                         let top = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0;
                         SetWindowPos(
                             hwnd,
-                            if top { HWND_NOTOPMOST } else { HWND_TOPMOST },
+                            if top && arg == "Top" {
+                                HWND_NOTOPMOST
+                            } else {
+                                HWND_TOPMOST
+                            },
                             0,
                             0,
                             0,
@@ -559,8 +740,14 @@ fn execute(tray: AppTray, target: isize, mut commands: std::vec::IntoIter<Vec<St
                         return;
                     }
                 }
-                "Screenshot" => tray.invoke_capture(arg == "OCR"),
+                "System" => {
+                    if let Err(e) = system(arg, hwnd) {
+                        notify("系统操作失败", &e.to_string());
+                        return;
+                    }
+                }
                 "Internal" => match arg {
+                    "Capture" | "OCR" => tray.invoke_capture(arg == "OCR"),
                     "Settings" => tray.invoke_settings_request(),
                     "Reopen" => tray.invoke_reopen_last_pin(),
                     "CloseAll" => tray.invoke_close_all_request(),
@@ -577,10 +764,9 @@ fn execute(tray: AppTray, target: isize, mut commands: std::vec::IntoIter<Vec<St
 mod tests {
     use super::*;
 
-    fn state() -> State {
-        let config = Arc::new(Config::default());
-        let stroke = Stroke {
-            config: config.clone(),
+    fn stroke() -> Stroke {
+        Stroke {
+            config: Arc::default(),
             target: null_mut(),
             group: None,
             screen: RECT::default(),
@@ -590,13 +776,27 @@ mod tests {
             last: Instant::now(),
             dirty: false,
             released: None,
-        };
-        State {
-            config: Arc::new(Mutex::new(config)),
-            stroke: Some(stroke),
-            timer: 0,
-            cancelled: false,
         }
+    }
+
+    #[test]
+    fn window_commands_skip_shell_surfaces() {
+        for class in [
+            "Progman",
+            "WorkerW",
+            "Shell_TrayWnd",
+            "Shell_SecondaryTrayWnd",
+            "NotifyIconOverflowWindow",
+            "TopLevelWindowForOverflowXamlIsland",
+        ] {
+            assert!(!is_app_window("Explorer.EXE", class), "{class}");
+        }
+        let core = "Windows.UI.Core.CoreWindow";
+        assert!(!is_app_window("StartMenuExperienceHost.exe", core));
+        assert!(!is_app_window("SearchHost.exe", core));
+        assert!(!is_app_window("app.exe", "#32768"));
+        assert!(is_app_window("explorer.exe", "CabinetWClass"));
+        assert!(is_app_window("app.exe", core));
     }
 
     #[test]
@@ -631,10 +831,8 @@ mod tests {
 
     #[test]
     fn sampling_depends_on_distance_not_event_rate() {
-        let mut slow = state();
-        let mut fast = state();
-        let a = slow.stroke.as_mut().unwrap();
-        let b = fast.stroke.as_mut().unwrap();
+        let mut a = stroke();
+        let mut b = stroke();
         for x in 101..=142 {
             a.move_to((x as f32, 100.));
         }
@@ -657,8 +855,7 @@ mod tests {
 
     #[test]
     fn short_trigger_keeps_the_same_grid() {
-        let mut drag = state();
-        let s = drag.stroke.as_mut().unwrap();
+        let mut s = stroke();
         Arc::make_mut(&mut s.config).distance = 1;
         s.move_to((101., 100.));
         assert_eq!(s.points.last(), Some(&(101., 100.)));
@@ -668,8 +865,7 @@ mod tests {
 
     #[test]
     fn long_strokes_keep_their_prefix_and_stop_at_the_limit() {
-        let mut drag = state();
-        let s = drag.stroke.as_mut().unwrap();
+        let mut s = stroke();
         s.move_to((1100., 100.));
         let prefix = s.points.clone();
         for _ in 0..2 {
@@ -688,6 +884,15 @@ mod tests {
 
     #[test]
     fn click_drag_and_timeout_are_distinct() {
+        let state = || {
+            let s = stroke();
+            State {
+                config: Arc::new(Mutex::new(s.config.clone())),
+                stroke: Some(s),
+                timer: 0,
+                cancelled: false,
+            }
+        };
         let mut click = state();
         let s = click.stroke.as_mut().unwrap();
         s.move_to((106., 103.));

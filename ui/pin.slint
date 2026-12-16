@@ -1,5 +1,25 @@
 import { Theme } from "theme.slint";
 
+component HintBox inherits Rectangle {
+    in property <string> text;
+    background: Theme.pin-hint-background;
+    border-width: 1px;
+    border-color: Theme.pin-hint-border;
+    drop-shadow-color: Theme.shadow;
+    drop-shadow-blur: 6px;
+    drop-shadow-offset-y: 1px;
+    width: label.preferred-width + 12px;
+    height: max(24px, label.preferred-height + 8px);
+
+    label := Text {
+        text: root.text;
+        color: Theme.pin-hint-foreground;
+        font-size: 12px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
 export component PinnedImage inherits Window {
     title: "UTools 贴图";
     no-frame: true;
@@ -10,6 +30,7 @@ export component PinnedImage inherits Window {
     min-width: 1px;
     min-height: 1px;
 
+    callback menu-action(int);
     in property <image> picture;
     in property <string> hint;
     in property <bool> focused: false;
@@ -42,36 +63,48 @@ export component PinnedImage inherits Window {
         drop-shadow-offset-y: 0px;
     }
 
-    // 左上角提示框
-    if root.hint != "": Rectangle {
+    ContextMenuArea {
+        Menu {
+            MenuItem {
+                title: "复制";
+                activated => { root.menu-action(0); }
+            }
+
+            MenuItem {
+                title: "保存";
+                activated => { root.menu-action(1); }
+            }
+
+            MenuSeparator { }
+
+            MenuItem {
+                title: "关闭";
+                activated => { root.menu-action(3); }
+            }
+
+            MenuItem {
+                title: "销毁";
+                activated => { root.menu-action(2); }
+            }
+        }
+    }
+
+    if root.hint != "": HintBox {
         x: 3px;
         y: 3px;
+        text: root.hint;
+    }
+}
 
-        width: min(root.width - 12px, hint-text.preferred-width + 12px);
-        height: min(root.height - 12px, max(24px, hint-text.preferred-height + 8px));
+export component PinHint inherits Window {
+    no-frame: true;
+    always-on-top: true;
+    background: transparent;
+    in property <string> text;
+    width: box.width;
+    height: box.height;
 
-        background: Theme.pin-hint-background;
-        border-width: 1px;
-        border-color: Theme.pin-hint-border;
-        clip: true;
-
-        // 轻一点的提示框阴影
-        drop-shadow-color: Theme.shadow;
-        drop-shadow-blur: 6px;
-        drop-shadow-offset-x: 0px;
-        drop-shadow-offset-y: 1px;
-
-        hint-text := Text {
-            x: 6px;
-            y: 0px;
-            width: parent.width - 12px;
-            height: parent.height;
-
-            text: root.hint;
-            color: Theme.pin-hint-foreground;
-            font-size: 12px;
-            vertical-alignment: center;
-            wrap: no-wrap;
-        }
+    box := HintBox {
+        text: root.text;
     }
 }

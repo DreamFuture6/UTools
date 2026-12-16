@@ -128,13 +128,17 @@ export component Capture inherits Window {
     }
 
     // 两个工具栏作为整体避让屏幕边缘
+    in property <length> work-left;
+    in property <length> work-top;
+    in property <length> work-right;
+    in property <length> work-bottom;
     property <length> bars-height: root.active-tool == 0 ? 40px : 86px;
 
     property <length> bars-y: max(
-        0px,
+        root.work-top,
         min(
-            root.height - root.bars-height,
-            root.bottom + 6px + root.bars-height <= root.height
+            root.height - root.work-bottom - root.bars-height,
+            root.bottom + 6px + root.bars-height <= root.height - root.work-bottom
         ? root.bottom + 6px
         : root.top - root.bars-height - 6px));
 
@@ -168,8 +172,8 @@ export component Capture inherits Window {
     property <string> color-value: root.rgb-mode ? root.pixel-rgb : root.pixel-hex;
     property <float> sample-u: capture-area.mouse-x / max(1px, root.width); // 鼠标在截图窗口中的归一化水平坐标
     property <float> sample-v: capture-area.mouse-y / max(1px, root.height); // 鼠标在截图窗口中的归一化垂直坐标
-    property <bool> tracking: !root.quick && root.active-tool == 0 && !root.exporting && (capture-area.has-hover || capture-area.pressed);
-    property <bool> magnifier-active: root.tracking && root.show-magnifier;
+    property <bool> tracking: root.active-tool == 0 && !root.exporting && (capture-area.has-hover || capture-area.pressed);
+    property <bool> magnifier-active: !root.quick && root.tracking && root.show-magnifier;
 
     callback sample-pixel(float, float);
     callback copy-color(string);
@@ -390,7 +394,7 @@ export component Capture inherits Window {
         if index == 7 && root.can-undo && !root.drawing { root.undo-edit(); }
         if index == 8 { root.finish(0); }
         if index == 9 && root.active-tool == 0 { root.rgb-mode = !root.rgb-mode; }
-        if index == 10 && root.tracking {
+        if index == 10 && !root.quick && root.tracking {
             root.sample-pixel(root.sample-u, root.sample-v);
             root.copy-color(root.color-value);
         }
@@ -462,7 +466,7 @@ export component Capture inherits Window {
 
         // 四块遮罩只覆盖选区外
         Rectangle { // 上方遮罩
-            visible: !root.quick && !root.exporting;
+            visible: !root.exporting;
             x: 0px;
             y: 0px;
             width: root.width;
@@ -471,7 +475,7 @@ export component Capture inherits Window {
         }
 
         Rectangle { // 下方遮罩
-            visible: !root.quick && !root.exporting;
+            visible: !root.exporting;
             x: 0px;
             y: root.bottom;
             width: root.width;
@@ -480,7 +484,7 @@ export component Capture inherits Window {
         }
 
         Rectangle { // 左侧遮罩
-            visible: !root.quick && !root.exporting;
+            visible: !root.exporting;
             x: 0px;
             y: root.top;
             width: root.left;
@@ -489,7 +493,7 @@ export component Capture inherits Window {
         }
 
         Rectangle { // 右侧遮罩
-            visible: !root.quick && !root.exporting;
+            visible: !root.exporting;
             x: root.right;
             y: root.top;
             width: root.width - root.right;
@@ -709,10 +713,10 @@ export component Capture inherits Window {
         // 一级工具栏
         toolbar := ToolBar {
             visible: root.selected && !root.dragging && !root.exporting;
-            limit-width: root.width;
+            limit-width: root.width - root.work-left - root.work-right;
 
             // 工具栏与选区右侧对齐，自动避让屏幕边缘
-            x: max(0px, min(root.right - self.width, root.width - self.width));
+            x: max(root.work-left, min(root.right - self.width, root.width - root.work-right - self.width));
             y: root.bars-y;
 
             // 标注工具
@@ -842,8 +846,8 @@ export component Capture inherits Window {
         ToolBar {
             horizontal-padding: 10px;
             visible: root.selected && !root.dragging && root.active-tool != 0 && !root.exporting;
-            limit-width: root.width;
-            x: max(0px, min(root.right - self.width, root.width - self.width));
+            limit-width: root.width - root.work-left - root.work-right;
+            x: max(root.work-left, min(root.right - self.width, root.width - root.work-right - self.width));
             y: root.bars-y + 46px;
 
             // 矩形、椭圆、铅笔、箭头
@@ -1098,11 +1102,17 @@ export component Capture inherits Window {
                 border-color: #888888;
                 border-width: 1px;
 
-                Image {
+                // 软件渲染器以 1/256 源像素为步长做最近邻采样。
+                property <float> side: round(135px / 1phx);
+                property <float> step: max(1, floor(15 * 256 / self.side));
+                property <length> start: ceil(7 * 256 / self.step) * 1phx;
+                property <length> end: ceil(8 * 256 / self.step) * 1phx;
+
+                sample := Image {
                     x: 1px;
                     y: 1px;
-                    width: 135px;
-                    height: 135px;
+                    width: parent.side * 1phx;
+                    height: self.width;
                     source: root.magnifier-image;
                     image-fit: fill;
                     image-rendering: pixelated;
@@ -1110,10 +1120,10 @@ export component Capture inherits Window {
 
                 // 中心像素边框
                 Rectangle {
-                    x: 64px;
-                    y: 64px;
-                    width: 9px;
-                    height: 9px;
+                    x: sample.x + parent.start;
+                    y: sample.y + parent.start;
+                    width: parent.end - parent.start;
+                    height: self.width;
                     background: transparent;
                     border-width: 1px;
                     border-color: root.pixel-color.red * 0.299 + root.pixel-color.green * 0.587 + root.pixel-color.blue * 0.114 > 128 ? black : white;

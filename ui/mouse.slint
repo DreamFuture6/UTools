@@ -1,7 +1,8 @@
-import { ComboBox, LineEdit, TextEdit, ScrollView } from "std-widgets.slint";
+import { LineEdit, TextEdit, ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { ToolButton } from "controls.slint";
 import {
+    SettingCombo,
     Label,
     Hint,
     ClickArea,
@@ -445,17 +446,10 @@ export component MousePanel inherits VerticalLayout {
         HorizontalLayout {
             spacing: 6px;
             cross-axis-alignment: center;
-            if MouseSettings.groups.length > 0: ComboBox {
+            if MouseSettings.groups.length > 0: SettingCombo {
                 model: MouseSettings.groups;
                 current-index <=> MouseSettings.group;
-                selected(_) => { MouseSettings.refresh(); blur.running = true; }
-
-                // 弹层关闭时会把焦点还给下拉框，等关闭后再清除。
-                blur := Timer {
-                    interval: 1ms;
-                    running: false;
-                    triggered => { self.running = false; parent.clear-focus(); }
-                }
+                selected(_) => { MouseSettings.refresh(); }
             }
             if MouseSettings.groups.length == 0: Hint {
                 text: "为一组程序单独设置手势";
@@ -616,7 +610,7 @@ component GestureSelect inherits Card {
     menu := PopupWindow {
         y: root.height + 4px;
         width: root.width;
-        height: 286px;
+        height: min(286px, root.icons.length * 44px + 10px);
         close-policy: close-on-click-outside;
 
         Card {
@@ -750,7 +744,7 @@ export component GestureDialog inherits Window {
                     height: self.preferred-height;
                     spacing: 7px;
                     for step[i] in root.steps: Card {
-                        height: step.op == 2 ? 90px : 52px;
+                        height: step.op == 5 ? 90px : 52px;
 
                         VerticalLayout {
                             padding: 9px;
@@ -766,21 +760,21 @@ export component GestureDialog inherits Window {
                                     horizontal-alignment: center;
                                 }
 
-                                ComboBox {
+                                SettingCombo {
                                     width: 142px;
                                     model: root.operations;
                                     current-index: step.op;
                                     selected(_) => { root.change-op(i,self.current-index); }
                                 }
 
-                                if step.options.length > 0: ComboBox {
+                                if step.options.length > 0: SettingCombo {
                                     model: step.options;
                                     current-index: step.choice;
                                     selected(_) => { step.choice = self.current-index; root.validate(); }
                                 }
                                 if step.options.length == 0: LineEdit {
                                     text: step.arg;
-                                    placeholder-text: step.op == 0 ? "如 Ctrl+Shift+T" : step.op == 2 ? "程序路径" : step.op == 3 ? "如 https://example.com" : step.op == 4 ? "要输入的文字" : "毫秒";
+                                    placeholder-text: step.op == 0 ? "如 Ctrl+Shift+T" : step.op == 5 ? "程序路径" : step.op == 6 ? "如 https://example.com" : step.op == 7 ? "要输入的文字" : "毫秒";
                                     edited(s) => { step.arg = s; root.validate(); }
                                 }
                                 MoveButtons {
@@ -795,10 +789,14 @@ export component GestureDialog inherits Window {
                                 }
                             }
 
-                            if step.op == 2: LineEdit {
-                                text: step.extra;
-                                placeholder-text: "启动参数（可选）";
-                                edited(s) => { step.extra = s; root.validate(); }
+                            if step.op == 5: HorizontalLayout {
+                                padding-left: 24px;
+
+                                LineEdit {
+                                    text: step.extra;
+                                    placeholder-text: "启动参数（可选）";
+                                    edited(s) => { step.extra = s; root.validate(); }
+                                }
                             }
                         }
                     }

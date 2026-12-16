@@ -12,7 +12,17 @@ use slint::winit_030::winit::{
 const GLOBAL: usize = 4;
 pub const PIN: usize = 6;
 const FORMAT: usize = 9;
+pub const SLOW: usize = SHORTCUTS.len() - 1;
 pub type Shortcuts = [String; SHORTCUTS.len()];
+
+pub fn modifier_name(key: PhysicalKey) -> Option<&'static str> {
+    match key {
+        PhysicalKey::Code(KeyCode::AltLeft | KeyCode::AltRight) => Some("Alt"),
+        PhysicalKey::Code(KeyCode::ControlLeft | KeyCode::ControlRight) => Some("Ctrl"),
+        PhysicalKey::Code(KeyCode::ShiftLeft | KeyCode::ShiftRight) => Some("Shift"),
+        _ => None,
+    }
+}
 
 pub fn modifiers(state: ModifiersState) -> Modifiers {
     let mut mods = Modifiers::empty();
@@ -55,6 +65,12 @@ pub fn validate(keys: &mut Shortcuts) -> Result<()> {
         if matches!(i, PIN | FORMAT) && keys[i] == SHORTCUTS[i] {
             continue;
         }
+        if i == SLOW
+            && matches!(keys[i].as_str(), "Ctrl" | "Shift" | "Alt")
+            && !keys[..i].contains(&keys[i])
+        {
+            continue;
+        }
         let key = keys[i]
             .parse::<HotKey>()
             .map_err(|_| format!("无效的快捷键「{}」", keys[i]))?;
@@ -73,17 +89,9 @@ pub fn input(code: PhysicalKey, state: ModifiersState) -> Result<Option<String>>
     let PhysicalKey::Code(code) = code else {
         return Err("无法识别这个按键".into());
     };
-    if matches!(
-        code,
-        KeyCode::ControlLeft
-            | KeyCode::ControlRight
-            | KeyCode::ShiftLeft
-            | KeyCode::ShiftRight
-            | KeyCode::AltLeft
-            | KeyCode::AltRight
-            | KeyCode::SuperLeft
-            | KeyCode::SuperRight
-    ) {
+    if modifier_name(PhysicalKey::Code(code)).is_some()
+        || matches!(code, KeyCode::SuperLeft | KeyCode::SuperRight)
+    {
         return Ok(None);
     }
     if state.super_key() {
@@ -154,13 +162,69 @@ impl Bindings {
 pub struct CaptureKeys {
     mods: ModifiersState,
     shift_only: bool,
+    slow: Option<PhysicalKey>,
+    cursor: Option<(i32, i32)>,
+    remainder: (i32, i32),
+}
+
+fn fifth(delta: i32, remainder: &mut i32) -> i32 {
+    let total = delta + *remainder;
+    *remainder = total % 5;
+    total / 5
+}
+
+#[test]
+fn precision_preserves_small_movements() {
+    let mut remainder = 0;
+    assert_eq!((0..15).map(|_| fifth(1, &mut remainder)).sum::<i32>(), 3);
+    assert_eq!(fifth(-9, &mut remainder), -1);
+    assert_eq!(fifth(-1, &mut remainder), -1);
 }
 
 impl CaptureKeys {
+    // 只在截图窗口内调整指针，保留不足一像素的位移，不改系统鼠标速度。
+    pub fn precision_move(&mut self, window: &slint::Window, event: &WindowEvent) -> bool {
+        use slint::winit_030::{WinitWindowAccessor, winit::dpi::PhysicalPosition};
+        let WindowEvent::CursorMoved { position, .. } = event else {
+            return false;
+        };
+        let pos = (position.x as i32, position.y as i32);
+        let prev = self.cursor.replace(pos);
+        if self.slow.is_none() {
+            return false;
+        }
+        let Some((x, y)) = prev else { return false };
+        if pos == (x, y) {
+            return false;
+        }
+        let next = (
+            x + fifth(pos.0 - x, &mut self.remainder.0),
+            y + fifth(pos.1 - y, &mut self.remainder.1),
+        );
+        if window.with_winit_window(|w| {
+            w.set_cursor_position(PhysicalPosition::new(next.0, next.1))
+                .is_ok()
+        }) != Some(true)
+        {
+            return false;
+        }
+        self.cursor = Some(next);
+        true
+    }
+
     pub fn action(&mut self, event: &WindowEvent, keys: &Shortcuts) -> Option<usize> {
         match event {
             WindowEvent::Focused(false) => *self = Self::default(),
-            WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
+            WindowEvent::CursorLeft { .. } => self.cursor = None,
+            WindowEvent::ModifiersChanged(m) => {
+                self.mods = m.state();
+                if let Some(key) = self.slow
+                    && modifier_name(key).is_none()
+                    && input(key, self.mods).ok().flatten().as_ref() != Some(&keys[SLOW])
+                {
+                    self.slow = None;
+                }
+            }
             WindowEvent::MouseInput {
                 button: MouseButton::Middle,
                 state: ElementState::Pressed,
@@ -171,6 +235,16 @@ impl CaptureKeys {
                 is_synthetic: false,
                 ..
             } if !event.repeat => {
+                let key = event.physical_key;
+                if self.slow == Some(key) && !event.state.is_pressed() {
+                    self.slow = None;
+                    return None;
+                }
+                if event.state.is_pressed() && modifier_name(key) == Some(keys[SLOW].as_str()) {
+                    self.slow = Some(key);
+                    self.remainder = (0, 0);
+                    return None;
+                }
                 // 保留原来的单独 Shift，组合键使用 Shift 时不切换颜色格式。
                 if matches!(
                     event.physical_key,
@@ -186,7 +260,12 @@ impl CaptureKeys {
                 } else if event.state.is_pressed() {
                     self.shift_only = false;
                     let name = input(event.physical_key, self.mods).ok()??;
-                    return (GLOBAL..keys.len()).find(|&i| keys[i] == name);
+                    if keys[SLOW] == name {
+                        self.slow = Some(key);
+                        self.remainder = (0, 0);
+                    } else {
+                        return (GLOBAL..SLOW).find(|&i| keys[i] == name);
+                    }
                 }
             }
             _ => {}

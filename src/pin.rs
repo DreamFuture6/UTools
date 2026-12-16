@@ -30,8 +30,9 @@ struct Record {
 }
 
 impl Record {
-    fn minimum(&self) -> i32 {
-        10.max(3000u32.div_ceil(self.width.min(self.height)) as i32)
+    fn clamp_zoom(&self, zoom: i32) -> i32 {
+        let minimum = 10.max(3000u32.div_ceil(self.width.min(self.height)) as i32);
+        zoom.clamp(minimum, 200)
     }
 
     fn size(&self) -> PhysicalSize {
@@ -42,8 +43,8 @@ impl Record {
 }
 
 #[derive(Default, Serialize, Deserialize)]
-struct Index {
-    closed: Vec<Record>, // 末尾为栈顶
+struct Index<History = Vec<Record>> {
+    closed: History,     // 末尾为栈顶，写入时直接借用保留的记录
     active: Vec<Record>, // 按打开顺序保存
 }
 
@@ -102,17 +103,16 @@ impl CustomApplicationHandler for RenderHandler {
         // 首次绘制过程中，窗口可能刚登记自己的 gate
         let gate = self.0.borrow().get(&id).and_then(Weak::upgrade);
 
-        if let Some(gate) = gate {
-            if let Some(target) = gate.target.get() {
-                if window.size() == target {
-                    if drawn_size == target {
-                        gate.target.set(None);
-                        gate.anchor.set(None);
-                    } else {
-                        // 如果绘制内部修正了尺寸，再绘制一帧确认
-                        window.request_redraw();
-                    }
-                }
+        if let Some(gate) = gate
+            && let Some(target) = gate.target.get()
+            && (window.size() == target || gate.anchor.get().is_none())
+        {
+            if drawn_size == window.size() {
+                gate.target.set(None);
+                gate.anchor.set(None);
+            } else {
+                // 如果绘制内部修正了尺寸，再绘制一帧确认
+                window.request_redraw();
             }
         }
 
@@ -139,6 +139,7 @@ pub struct Pin {
     drag: Cell<Option<Drag>>,
     remember: Cell<bool>,
     hint_timer: Timer,
+    bubble: RefCell<Option<Rc<crate::PinHint>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -190,7 +191,7 @@ impl Manager {
         });
 
         for r in &mut index.closed {
-            r.zoom = r.zoom.clamp(r.minimum(), 200);
+            r.zoom = r.clamp_zoom(r.zoom);
             r.opacity = r.opacity.clamp(10, 100);
         }
 
@@ -248,13 +249,12 @@ impl Manager {
         let mut closed = self.closed.borrow_mut();
         let excess = closed.len().saturating_sub(self.history_limit.get());
         self.write_index(&Index {
-            closed: closed[excess..].to_vec(),
+            closed: &closed[excess..],
             active: self
                 .active
                 .borrow()
                 .iter()
-                .filter(|p| p.remember.get())
-                .map(|p| p.record.borrow().clone())
+                .filter_map(|p| p.remembered())
                 .collect(),
         })?;
         // 索引写入成功后再移除最早关闭的贴图，保留原有保存失败时的回滚逻辑。
@@ -266,7 +266,7 @@ impl Manager {
         Ok(())
     }
 
-    fn write_index(&self, index: &Index) -> Result<()> {
+    fn write_index(&self, index: &Index<&[Record]>) -> Result<()> {
         let mut temp = tempfile::NamedTempFile::new_in(&self.dir)?;
 
         serde_json::to_writer(&mut temp, index)?;
@@ -284,10 +284,10 @@ impl Manager {
             TimerMode::SingleShot,
             Duration::from_millis(200),
             move || {
-                if let Some(m) = weak.upgrade() {
-                    if let Err(_e) = m.save() {
-                        debug_log!("保存贴图状态失败：{_e}");
-                    }
+                if let Some(m) = weak.upgrade()
+                    && let Err(_e) = m.save()
+                {
+                    debug_log!("保存贴图状态失败：{_e}");
                 }
             },
         );
@@ -315,7 +315,7 @@ impl Manager {
             opacity: 100,
         };
 
-        record.zoom = record.zoom.max(record.minimum());
+        record.zoom = record.clamp_zoom(record.zoom);
 
         let path = self.path(&record.id);
 
@@ -325,22 +325,15 @@ impl Manager {
         temp.as_file().sync_all()?;
         temp.persist(&path)?;
 
-        match Pin::new(self, record, image) {
-            Ok(pin) => Ok(pin),
-            Err(_e) => {
-                let _ = fs::remove_file(path);
-                Err(_e)
-            }
-        }
+        Pin::new(self, record, image).inspect_err(|_| {
+            let _ = fs::remove_file(path);
+        })
     }
 
     pub fn show_new(&self, pin: Rc<Pin>, position: WindowPosition) -> Result<()> {
-        if let Err(_e) = self.show(&pin, position, false) {
+        self.show(&pin, position, false).inspect_err(|_| {
             let _ = fs::remove_file(self.path(&pin.record.borrow().id));
-            return Err(_e);
-        }
-
-        Ok(())
+        })
     }
 
     pub fn reopen(self: &Rc<Self>) -> Result<()> {
@@ -357,7 +350,7 @@ impl Manager {
 
         record.width = image.width();
         record.height = image.height();
-        record.zoom = record.zoom.clamp(record.minimum(), 200);
+        record.zoom = record.clamp_zoom(record.zoom);
 
         let position = pin_native::cursor_position()?;
         let pin = Pin::new(self, record, image)?;
@@ -366,10 +359,7 @@ impl Manager {
     }
 
     fn show(&self, pin: &Rc<Pin>, position: WindowPosition, restoring: bool) -> Result<()> {
-        if let Err(e) = pin.show(position) {
-            pin.dispose();
-            return Err(e);
-        }
+        pin.show(position).inspect_err(|_| pin.dispose())?;
         // 恢复贴图时，窗口显示成功后才移出历史。
         let old = if restoring {
             self.closed.borrow_mut().pop()
@@ -390,58 +380,40 @@ impl Manager {
         Ok(())
     }
 
-    fn close(&self, id: &str) -> Result<()> {
-        let index = self
-            .active
-            .borrow()
-            .iter()
-            .position(|p| p.record.borrow().id == id);
-
-        let Some(index) = index else {
-            return Ok(());
-        };
-
-        let pin = self.active.borrow_mut().remove(index);
-
-        if pin.remember.get() {
-            self.closed.borrow_mut().push(pin.record.borrow().clone());
-        }
-
-        if let Err(_e) = self.save() {
-            if pin.remember.get() {
-                self.closed.borrow_mut().pop();
-            }
-            self.active.borrow_mut().insert(index, pin);
-            return Err(_e);
-        }
-
-        pin.dispose();
-
-        Ok(())
+    fn close(&self, pin: &Rc<Pin>, destroy: bool) -> Result<()> {
+        let index = self.active.borrow().iter().position(|p| Rc::ptr_eq(p, pin));
+        let Some(i) = index else { return Ok(()) };
+        self.close_range(i..i + 1, destroy)
     }
 
     pub fn close_all(&self) -> Result<()> {
-        let pins = std::mem::take(&mut *self.active.borrow_mut());
+        let count = self.active.borrow().len();
+        self.close_range(0..count, false)
+    }
 
+    fn close_range(&self, range: std::ops::Range<usize>, destroy: bool) -> Result<()> {
+        let start = range.start;
+        let pins: Vec<_> = self.active.borrow_mut().drain(range).collect();
         let old_len = self.closed.borrow().len();
-
-        // 先打开的先关闭，最后打开的最后入栈
-        for pin in &pins {
-            if pin.remember.get() {
-                self.closed.borrow_mut().push(pin.record.borrow().clone());
-            }
+        if !destroy {
+            // 按打开顺序入栈，最后打开的最先恢复。
+            self.closed
+                .borrow_mut()
+                .extend(pins.iter().filter_map(|p| p.remembered()));
         }
 
-        if let Err(_e) = self.save() {
+        if let Err(e) = self.save() {
             self.closed.borrow_mut().truncate(old_len);
-            *self.active.borrow_mut() = pins;
-            return Err(_e);
+            self.active.borrow_mut().splice(start..start, pins);
+            return Err(e);
         }
 
         for pin in pins {
             pin.dispose();
+            if destroy && pin.remember.get() {
+                fs::remove_file(self.path(&pin.record.borrow().id))?;
+            }
         }
-
         Ok(())
     }
 
@@ -472,7 +444,9 @@ impl Manager {
     pub fn bind_callbacks(self: &Rc<Self>, app: &crate::AppTray) {
         let p = self.clone();
         app.on_close_all_request(move || {
-            if let Err(_e) = p.close_all() {
+            if p.active.borrow().is_empty() {
+                notify("UTools", "当前没有可关闭的贴图");
+            } else if let Err(_e) = p.close_all() {
                 debug_log!("关闭全部贴图失败：{_e}");
             }
         });
@@ -511,23 +485,38 @@ mod tests {
                 opacity: 100,
             });
         }
+        let index = dir.path().join("pins.json");
+        // 用目录阻止索引替换，失败时不得提前丢弃记录或 PNG。
+        fs::create_dir(&index)?;
+        assert!(pins.set_history_limit(10).is_err());
+        assert_eq!(pins.closed.borrow().len(), 16);
+        assert!(pins.path("0").exists());
+        fs::remove_dir(&index)?;
         pins.set_history_limit(15)?;
         pins.set_history_limit(10)?;
+        let expected = Index {
+            closed: pins.closed.borrow().clone(),
+            active: vec![],
+        };
+        assert_eq!(fs::read(index)?, serde_json::to_vec(&expected)?);
         assert!(!pins.path("5").exists());
         assert!(pins.path("6").exists());
         let restored = Manager::load(dir.path().into())?;
         let records = restored.closed.borrow();
         assert_eq!(records.len(), 10);
+        assert_eq!(records[0].zoom, 150);
         assert_eq!(records.last().unwrap().id, "15");
         Ok(())
     }
 }
 
 impl Pin {
+    fn remembered(&self) -> Option<Record> {
+        self.remember.get().then(|| self.record.borrow().clone())
+    }
+
     fn new(manager: &Rc<Manager>, record: Record, image: RgbaImage) -> Result<Rc<Self>> {
         let ui = crate::settings::themed(PinnedImage::new()?);
-        ui.set_focused(false);
-
         ui.set_picture(image_for_ui(&image));
 
         let pin = Rc::new(Self {
@@ -539,6 +528,7 @@ impl Pin {
             drag: Cell::new(None),
             remember: Cell::new(true),
             hint_timer: Timer::default(),
+            bubble: RefCell::default(),
         });
 
         let weak = Rc::downgrade(&pin);
@@ -572,11 +562,13 @@ impl Pin {
                     ..
                 } if event.logical_key == Key::Named(NamedKey::Escape) => {
                     let focused = window.with_winit_window(|w| w.has_focus()).unwrap_or(false);
-                    if focused && !*is_synthetic && event.state == ElementState::Released {
-                        let id = pin.record.borrow().id.clone();
-                        if let Err(_e) = manager.close(&id) {
-                            debug_log!("关闭贴图失败：{_e}");
-                        }
+                    if focused
+                        && !*is_synthetic
+                        && !event.repeat
+                        && event.state == ElementState::Pressed
+                        && let Err(_e) = manager.close(&pin, false)
+                    {
+                        debug_log!("关闭贴图失败：{_e}");
                     }
                     return EventResult::PreventDefault;
                 }
@@ -584,58 +576,45 @@ impl Pin {
                 WindowEvent::MouseWheel { delta, .. } => {
                     let (x, y) = match delta {
                         MouseScrollDelta::LineDelta(x, y) => (*x as f64, *y as f64),
-
                         MouseScrollDelta::PixelDelta(p) => (p.x, p.y),
                     };
-
-                    let value = if y != 0.0 {
-                        y
-                    } else if pin.modifiers.get().shift_key() {
+                    let value = if y == 0. && pin.modifiers.get().shift_key() {
                         x
                     } else {
-                        0.0
+                        y
                     };
-
-                    if value != 0.0 {
-                        let direction = if value > 0.0 { 1 } else { -1 };
-
-                        if let Err(_e) = pin.adjust(&manager, direction) {
-                            debug_log!("调整贴图失败：{_e}");
-                        }
+                    if value != 0.
+                        && let Err(_e) = pin.adjust(&manager, if value > 0. { 1 } else { -1 })
+                    {
+                        debug_log!("调整贴图失败：{_e}");
                     }
-
                     return EventResult::PreventDefault;
                 }
 
                 WindowEvent::MouseInput {
-                    state: ElementState::Pressed,
+                    state,
                     button: MouseButton::Left,
                     ..
                 } => {
-                    if pin.gate.target.get().is_none() {
+                    if state.is_pressed() {
+                        // 首帧或缩放后立即拖动时，不再使用旧锚点。
+                        pin.gate.anchor.set(None);
                         if let Err(_e) = pin.start_drag() {
                             debug_log!("拖动贴图失败：{_e}");
                         }
+                    } else {
+                        pin.drag.set(None);
                     }
-
                     return EventResult::PreventDefault;
                 }
 
-                WindowEvent::MouseInput {
-                    state: ElementState::Released,
-                    button: MouseButton::Left,
-                    ..
-                } => {
-                    pin.drag.set(None);
-
-                    return EventResult::PreventDefault;
-                }
-
-                WindowEvent::CursorMoved { .. } if pin.drag.get().is_some() => {
-                    if let Err(_e) = pin.move_drag() {
+                WindowEvent::CursorMoved { .. } => {
+                    let Some(drag) = pin.drag.get() else {
+                        return EventResult::Propagate;
+                    };
+                    if let Err(_e) = pin.move_drag(drag) {
                         debug_log!("拖动贴图失败：{_e}");
                     }
-
                     return EventResult::PreventDefault;
                 }
 
@@ -668,13 +647,25 @@ impl Pin {
         let weak = Rc::downgrade(&pin);
         let owner = Rc::downgrade(manager);
 
-        pin.ui.window().on_close_requested(move || {
-            if let (Some(pin), Some(manager)) = (weak.upgrade(), owner.upgrade()) {
-                let id = pin.record.borrow().id.clone();
-
-                if let Err(_e) = manager.close(&id) {
-                    debug_log!("关闭贴图失败：{_e}");
+        pin.ui.on_menu_action(move |action| {
+            let (Some(pin), Some(manager)) = (weak.upgrade(), owner.upgrade()) else {
+                return;
+            };
+            // Slint 在菜单回调期间仍借用菜单，等回调返回后再隐藏窗口。
+            Timer::single_shot(Duration::ZERO, move || {
+                if let Err(e) = pin.menu_action(&manager, action) {
+                    notify("贴图操作失败", &e.to_string());
                 }
+            });
+        });
+
+        let weak = Rc::downgrade(&pin);
+        let owner = Rc::downgrade(manager);
+        pin.ui.window().on_close_requested(move || {
+            if let (Some(pin), Some(manager)) = (weak.upgrade(), owner.upgrade())
+                && let Err(_e) = manager.close(&pin, false)
+            {
+                debug_log!("关闭贴图失败：{_e}");
             }
 
             // 隐藏及释放由 manager.close() 完成
@@ -684,12 +675,34 @@ impl Pin {
         Ok(pin)
     }
 
+    fn menu_action(self: &Rc<Self>, manager: &Manager, action: i32) -> Result<()> {
+        if action >= 2 {
+            return manager.close(self, action == 2);
+        }
+        let image = self.ui.get_picture().to_rgba8().ok_or("无法读取贴图")?;
+        let (w, h) = (image.width(), image.height());
+        if action == 0 {
+            arboard::Clipboard::new()?.set_image(arboard::ImageData {
+                width: w as usize,
+                height: h as usize,
+                bytes: image.as_bytes().into(),
+            })?;
+        } else {
+            let rgba =
+                RgbaImage::from_raw(w, h, image.as_bytes().to_vec()).ok_or("无法读取贴图")?;
+            crate::utils::save_image_dialog(&rgba)?;
+        }
+        Ok(())
+    }
+
     fn init_native(&self) -> Result<()> {
         self.ui
             .window()
             .with_winit_window(|w| -> Result<()> {
                 if self.gate.native_id.get() != Some(w.id()) {
                     pin_native::prepare(w)?;
+                    #[cfg(windows)]
+                    pin_native::protect(w, self.record.borrow().size());
 
                     pin_native::set_opacity(w, self.record.borrow().opacity)?;
 
@@ -705,7 +718,7 @@ impl Pin {
             .unwrap_or(Ok(()))
     }
 
-    fn show(&self, position: WindowPosition) -> Result<()> {
+    fn show(self: &Rc<Self>, position: WindowPosition) -> Result<()> {
         let size = self.record.borrow().size();
 
         self.gate.target.set(Some(size));
@@ -713,7 +726,37 @@ impl Pin {
         self.ui.window().set_size(size);
         self.ui.window().set_position(position);
 
+        #[cfg(windows)]
+        {
+            // 新建贴图时原生窗口尚未就绪，等句柄可用后再显示。
+            let weak = Rc::downgrade(self);
+            let ui = self.ui.clone_strong();
+            slint::spawn_local(async move {
+                if let Ok(w) = ui.window().winit_window().await {
+                    crate::utils::disable_animation(&w);
+                } else {
+                    notify("显示贴图失败", "无法创建原生窗口");
+                    return;
+                }
+                if let Some(pin) = weak.upgrade()
+                    && let Err(e) = pin.present()
+                {
+                    notify("显示贴图失败", &e.to_string());
+                }
+            })?;
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        self.present()
+    }
+
+    fn present(&self) -> Result<()> {
         self.ui.show()?;
+        // Windows 在无边框样式生效前会把小贴图撑到系统窗口的最小尺寸。
+        #[cfg(windows)]
+        if let Some(size) = self.gate.target.get() {
+            self.ui.window().set_size(size);
+        }
         self.ui.set_focused(true);
         self.init_native()?;
 
@@ -728,17 +771,71 @@ impl Pin {
         Ok(())
     }
 
-    fn hint(&self, text: String) {
-        self.ui.set_hint(text.into());
+    fn hide_hint(&self) {
+        self.ui.set_hint("".into());
+        if let Some(bubble) = self.bubble.take() {
+            let _ = bubble.hide();
+        }
+    }
 
-        let weak = self.ui.as_weak();
-
+    fn hint(self: &Rc<Self>, text: String) {
+        let window = self.ui.window();
+        let scale = window.scale_factor();
+        let size = self.record.borrow().size().to_logical(scale);
+        if size.width >= 108. && size.height >= 34. {
+            self.hide_hint();
+            self.ui.set_hint(text.into());
+        } else {
+            self.ui.set_hint("".into());
+            let mut slot = self.bubble.borrow_mut();
+            if slot.is_none() {
+                let Ok(bubble) = crate::PinHint::new().map(crate::settings::themed) else {
+                    return;
+                };
+                let bubble = Rc::new(bubble);
+                *slot = Some(bubble.clone());
+                let _ = slint::spawn_local(async move {
+                    if let Ok(w) = bubble.window().winit_window().await
+                        && Rc::strong_count(&bubble) > 1
+                    {
+                        #[cfg(windows)]
+                        crate::utils::prepare_tool_window(&w);
+                        let _ = w.set_cursor_hittest(false);
+                        // 穿透会启用分层窗口，Windows 需要显式设置透明度才能显示。
+                        #[cfg(windows)]
+                        let _ = pin_native::set_opacity(&w, 100);
+                        let _ = bubble.show();
+                    }
+                });
+            }
+            let bubble = slot.as_ref().unwrap();
+            bubble.set_text(text.into());
+            let mut pos = window.position();
+            let offset = (30. * scale) as i32;
+            window.with_winit_window(|w| {
+                if let Some(m) = w.current_monitor() {
+                    let origin = m.position();
+                    pos.x = pos.x.clamp(
+                        origin.x,
+                        (origin.x + m.size().width as i32 - (108. * scale) as i32).max(origin.x),
+                    );
+                    pos.y = if pos.y >= origin.y + offset {
+                        pos.y - offset
+                    } else {
+                        (pos.y + (size.height * scale) as i32 + 2)
+                            .min(origin.y + m.size().height as i32 - offset)
+                    };
+                }
+            });
+            bubble.window().set_position(pos);
+        }
+        let weak = Rc::downgrade(self);
         self.hint_timer.start(
             TimerMode::SingleShot,
             Duration::from_millis(700),
             move || {
-                if let Some(ui) = weak.upgrade() {
-                    ui.set_hint("".into());
+                if let Some(pin) = weak.upgrade() {
+                    pin.hide_hint();
                 }
             },
         );
@@ -768,11 +865,7 @@ impl Pin {
         Ok(())
     }
 
-    fn move_drag(&self) -> Result<()> {
-        let Some(drag) = self.drag.get() else {
-            return Ok(());
-        };
-
+    fn move_drag(&self, drag: Drag) -> Result<()> {
         let (x, y, _) = cursor()?;
 
         let x = drag.origin.0 + x - drag.cursor.0;
@@ -794,7 +887,7 @@ impl Pin {
         Ok(())
     }
 
-    fn adjust(&self, manager: &Rc<Manager>, direction: i32) -> Result<()> {
+    fn adjust(self: &Rc<Self>, manager: &Rc<Manager>, direction: i32) -> Result<()> {
         // 绘制或拖动期间不响应调整
         if self.gate.target.get().is_some() || self.drag.get().is_some() {
             return Ok(());
@@ -803,69 +896,54 @@ impl Pin {
         let mods = self.modifiers.get();
         let step = direction * if mods.shift_key() { 1 } else { 5 };
 
-        if mods.control_key() {
-            // 调整不透明度
-            let old = self.record.borrow().opacity;
-            let next = (old + step).clamp(10, 100);
-
-            // 已达到上限或下限，仅刷新提示
-            if old == next {
-                self.hint(format!("透明度：{next}%"));
-                return Ok(());
+        let (label, old, next) = {
+            let r = self.record.borrow();
+            if mods.control_key() {
+                ("透明度", r.opacity, (r.opacity + step).clamp(10, 100))
+            } else {
+                ("缩放", r.zoom, r.clamp_zoom(r.zoom + step))
             }
+        };
+        let hint = format!("{label}：{next}%");
+        if old == next {
+            self.hint(hint);
+            return Ok(());
+        }
 
-            // 原生窗口设置成功后再更新记录
-            self.ui
-                .window()
+        let window = self.ui.window();
+        if mods.control_key() {
+            // 原生窗口设置成功后再更新记录。
+            window
                 .with_winit_window(|w| pin_native::set_opacity(w, next))
                 .ok_or("贴图原生窗口尚未就绪")??;
-
             self.record.borrow_mut().opacity = next;
-            self.hint(format!("透明度：{next}%"));
+            self.hint(hint);
         } else {
-            // 调整缩放比例
-            let (old, next) = {
-                let r = self.record.borrow();
-                (r.zoom, (r.zoom + step).clamp(r.minimum(), 200))
-            };
-
-            // 已达到上限或下限，仅刷新提示
-            if old == next {
-                self.hint(format!("缩放：{next}%"));
-                return Ok(());
-            }
-
             let size = {
                 let mut r = self.record.borrow_mut();
                 r.zoom = next;
                 r.size()
             };
-
-            let window = self.ui.window();
-
-            // 锁定下一次缩放，等待重绘完成
             self.gate.target.set(Some(size));
-            self.hint(format!("缩放：{next}%"));
-
-            // 只有物理像素尺寸发生变化时才调整窗口
+            self.hint(hint);
+            // 百分比变化仍需保存，仅在实际尺寸变化时移动窗口。
             if window.size() != size {
                 let anchor = window.position();
                 self.gate.anchor.set(Some(anchor));
+                #[cfg(windows)]
+                window.with_winit_window(|w| pin_native::protect(w, size));
                 window.set_size(size);
                 window.set_position(anchor);
             }
-
             window.request_redraw();
         }
-
-        // 只有百分比实际发生变化时才保存状态
         manager.save_later();
-
         Ok(())
     }
 
     fn dispose(&self) {
         self.hint_timer.stop();
+        self.hide_hint();
 
         if let Some(id) = self.gate.native_id.take() {
             self.gates.borrow_mut().remove(&id);
@@ -896,6 +974,140 @@ mod pin_native {
             return Err(std::io::Error::last_os_error().into());
         }
         Ok(slint::PhysicalPosition::new(point.x, point.y).into())
+    }
+
+    #[cfg(windows)]
+    pub fn protect(window: &Window, size: slint::PhysicalSize) {
+        if let Ok(hwnd) = crate::utils::win32_handle(window) {
+            window.set_enabled_buttons(slint::winit_030::winit::window::WindowButtons::CLOSE);
+            protect_hwnd(hwnd.0, size);
+        }
+    }
+
+    #[cfg(windows)]
+    fn protect_hwnd(hwnd: windows_sys::Win32::Foundation::HWND, size: slint::PhysicalSize) {
+        use windows_sys::{
+            Win32::{
+                Foundation::*,
+                UI::{Shell::*, WindowsAndMessaging::*},
+            },
+            core::w,
+        };
+        // 每次主动缩放更新允许的尺寸，外部窗口管理器仍可移动贴图。
+        unsafe extern "system" fn guard(
+            h: HWND,
+            msg: u32,
+            wp: WPARAM,
+            lp: LPARAM,
+            _: usize,
+            size: usize,
+        ) -> LRESULT {
+            let (width, height) = ((size & 65535) as i32, (size >> 16) as i32);
+            unsafe {
+                match msg {
+                    WM_SYSCOMMAND if matches!(wp as u32 & 0xfff0, SC_MAXIMIZE | SC_MINIMIZE) => {
+                        return 0;
+                    }
+                    WM_WINDOWPOSCHANGING => {
+                        let p = &mut *(lp as *mut WINDOWPOS);
+                        if IsIconic(h) != 0
+                            || IsZoomed(h) != 0
+                            || (p.flags & SWP_NOSIZE == 0 && (p.cx, p.cy) != (width, height))
+                        {
+                            p.flags |= SWP_NOMOVE | SWP_NOSIZE;
+                        }
+                    }
+                    WM_SIZE if wp == SIZE_MINIMIZED as usize || wp == SIZE_MAXIMIZED as usize => {
+                        ShowWindowAsync(h, SW_RESTORE);
+                        return 0;
+                    }
+                    // SWP_NOSENDCHANGING 会跳过上面的预检查。
+                    WM_WINDOWPOSCHANGED => {
+                        let p = &*(lp as *const WINDOWPOS);
+                        if p.flags & (SWP_NOSENDCHANGING | SWP_NOSIZE) == SWP_NOSENDCHANGING
+                            && (p.cx, p.cy) != (width, height)
+                        {
+                            SetWindowPos(
+                                h,
+                                std::ptr::null_mut(),
+                                0,
+                                0,
+                                width,
+                                height,
+                                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                            );
+                            return 0;
+                        }
+                    }
+                    WM_NCDESTROY => {
+                        RemovePropW(h, w!("UTools.Pin"));
+                    }
+                    _ => {}
+                }
+                DefSubclassProc(h, msg, wp, lp)
+            }
+        }
+        unsafe {
+            SetPropW(hwnd, w!("UTools.Pin"), hwnd);
+            SetWindowSubclass(
+                hwnd,
+                Some(guard),
+                1,
+                size.width as usize | (size.height as usize) << 16,
+            );
+        }
+    }
+
+    #[cfg(all(windows, test))]
+    #[test]
+    fn pin_window_commands() {
+        use std::ptr::{null, null_mut};
+        use windows_sys::{
+            Win32::{Foundation::*, UI::WindowsAndMessaging::*},
+            core::w,
+        };
+        unsafe {
+            let h = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!("UTools pin test"),
+                WS_POPUP,
+                100,
+                100,
+                30,
+                32,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null(),
+            );
+            assert!(!h.is_null());
+            protect_hwnd(h, slint::PhysicalSize::new(30, 32));
+            assert!(!GetPropW(h, w!("UTools.Pin")).is_null());
+            let position = |x, y, width, height, flags| {
+                SetWindowPos(
+                    h,
+                    null_mut(),
+                    x,
+                    y,
+                    width,
+                    height,
+                    flags | SWP_NOACTIVATE | SWP_NOZORDER,
+                );
+                let mut rect = RECT::default();
+                GetWindowRect(h, &mut rect);
+                (rect.left, rect.top, rect.right, rect.bottom)
+            };
+            assert_eq!(position(0, 0, 1920, 1080, 0), (100, 100, 130, 132));
+            // 只移动、不改变尺寸时应放行。
+            assert_eq!(position(40, 50, 0, 0, SWP_NOSIZE), (40, 50, 70, 82));
+            SendMessageW(h, WM_SYSCOMMAND, SC_MINIMIZE as usize, 0);
+            SendMessageW(h, WM_SYSCOMMAND, SC_MAXIMIZE as usize, 0);
+            assert_eq!(IsZoomed(h) | IsIconic(h), 0);
+            protect_hwnd(h, slint::PhysicalSize::new(60, 64));
+            assert_eq!(position(20, 25, 60, 64, 0), (20, 25, 80, 89));
+            DestroyWindow(h);
+        }
     }
 
     #[cfg(target_os = "windows")]

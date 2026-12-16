@@ -16,6 +16,89 @@ use winit::{
     keyboard::{KeyCode, ModifiersState, PhysicalKey},
 };
 
+pub fn prompt(
+    parent: Option<&Settings>,
+    title: &str,
+    message: &str,
+    accept: &str,
+    warning: bool,
+    yes: impl FnOnce() + 'static,
+) {
+    let Ok(d) = crate::Prompt::new().map(themed) else {
+        return;
+    };
+    d.set_heading(title.into());
+    d.set_message(message.into());
+    d.set_accept_label(accept.into());
+    d.set_warning(warning);
+    let owner = parent.map(ComponentHandle::as_weak);
+    let weak = d.as_weak();
+    let yes = Cell::new(Some(yes));
+    d.on_answer(move |ok| {
+        let Some(yes) = yes.take() else { return };
+        if let Some(ui) = owner.as_ref().and_then(slint::Weak::upgrade) {
+            enable(&ui, true);
+            focus_window(ui.window());
+        }
+        if let Some(d) = weak.upgrade() {
+            let _ = d.hide();
+        }
+        if ok {
+            yes();
+        }
+    });
+    let weak = d.as_weak();
+    d.window().on_close_requested(move || {
+        if let Some(d) = weak.upgrade() {
+            d.invoke_answer(false);
+        }
+        slint::CloseRequestResponse::HideWindow
+    });
+    if show_child(parent, &d).is_err() {
+        notify(title, message);
+    }
+}
+
+fn enable(_ui: &Settings, _on: bool) {
+    #[cfg(windows)]
+    {
+        use winit::platform::windows::WindowExtWindows;
+        _ui.window().with_winit_window(|w| w.set_enable(_on));
+    }
+}
+
+fn show_child(parent: Option<&Settings>, d: &(impl ComponentHandle + 'static)) -> Result<()> {
+    let owner = parent.map(ComponentHandle::as_weak);
+    let d = d.clone_strong();
+    slint::spawn_local(async move {
+        let window = d.window();
+        let result = window.winit_window().await.and_then(|_native| {
+            #[cfg(windows)]
+            crate::utils::disable_animation(&_native);
+            let parent = owner.and_then(|w| w.upgrade());
+            if let Some(ui) = &parent {
+                let origin = ui.window().position();
+                let size = ui.window().size();
+                let child = window.size();
+                window.set_position(slint::PhysicalPosition::new(
+                    origin.x + (size.width as i32 - child.width as i32) / 2,
+                    origin.y + (size.height as i32 - child.height as i32) / 2,
+                ));
+            }
+            d.show()?;
+            if let Some(ui) = &parent {
+                enable(ui, false);
+            }
+            focus_window(window);
+            Ok(())
+        });
+        if let Err(e) = result {
+            notify("打开弹窗失败", &e.to_string());
+        }
+    })?;
+    Ok(())
+}
+
 mod gestures;
 mod keys;
 use keys::{Bindings, Shortcuts};
@@ -62,7 +145,7 @@ struct Config {
 }
 
 // 前四项为全局快捷键，其余只在截图窗口中生效
-const SHORTCUTS: [&str; 12] = [
+const SHORTCUTS: [&str; 13] = [
     "F1",
     "F2",
     "Shift+F2",
@@ -75,6 +158,7 @@ const SHORTCUTS: [&str; 12] = [
     "Shift",
     "C",
     "Ctrl+Enter",
+    "Alt",
 ];
 
 pub const fn default_ocr_unload() -> bool {
@@ -129,7 +213,7 @@ impl Default for crate::mouse::Config {
             ("\\ UP", "切换窗口", "Window", "Switch"),
             ("\\ DOWN", "任务视图", "Window", "TaskView"),
             ("C", "计算器", "Execute", "calc.exe"),
-            ("O", "文字识别", "Screenshot", "OCR"),
+            ("O", "文字识别", "Internal", "OCR"),
             ("S", "保存", "SendKeys", "Ctrl+S"),
         ]
         .into_iter()
@@ -176,12 +260,15 @@ fn read_shortcuts<'de, D: serde::Deserializer<'de>>(
 ) -> std::result::Result<Shortcuts, D::Error> {
     let mut keys = Vec::<String>::deserialize(d)?;
     // 旧配置没有第 4 个全局快捷键，保留原有的局部按键顺序。
-    if keys.len() == SHORTCUTS.len() - 1 {
+    if keys.len() == keys::SLOW - 1 {
         let quick = std::iter::once(SHORTCUTS[3])
             .chain(["Ctrl+F3", "Alt+F3", "Shift+F3"])
             .find(|key| !keys.iter().any(|k| k.eq_ignore_ascii_case(key)))
             .ok_or_else(|| serde::de::Error::custom("快捷键 F3 及其组合已被占用"))?;
         keys.insert(3, quick.into());
+    }
+    if keys.len() == keys::SLOW {
+        keys.push(SHORTCUTS[keys::SLOW].into());
     }
     keys.try_into()
         .map_err(|_| serde::de::Error::custom("快捷键数量无效"))
@@ -283,6 +370,9 @@ pub fn init(tray: &AppTray, capture: &Capture, pins: Rc<crate::pin::Manager>) ->
             if matches!(event, WindowEvent::CursorEntered { .. }) {
                 focus_window(window);
             }
+            if local.precision_move(window, event) {
+                return EventResult::PreventDefault;
+            }
             if let Some(i) = local.action(event, &m.config.borrow().shortcuts)
                 && weak.upgrade().is_some_and(|c| c.invoke_shortcut(i as i32))
             {
@@ -373,11 +463,7 @@ impl Manager {
 
     fn message(&self, title: &str, text: &str) {
         if let Some(ui) = self.window.borrow().upgrade() {
-            let dialog = rfd::MessageDialog::new()
-                .set_title(title)
-                .set_description(text);
-            ui.window()
-                .with_winit_window(|w| dialog.set_parent(w).show());
+            prompt(Some(&ui), title, text, "", true, || {});
         }
     }
 
@@ -488,14 +574,27 @@ impl Manager {
             }
         });
         let m = self.clone();
+        let weak = ui.as_weak();
         ui.on_reset_keys(move || {
-            let mut c = m.config.borrow().clone();
-            c.shortcuts = SHORTCUTS.map(str::to_owned);
-            if let Err(e) = m.save(c, None) {
-                m.message("恢复默认值失败", &e.to_string());
-            }
+            let m = m.clone();
+            prompt(
+                weak.upgrade().as_ref(),
+                "恢复快捷键",
+                "确定将所有快捷键恢复为默认值吗？",
+                "恢复默认值",
+                false,
+                move || {
+                    let mut c = m.config.borrow().clone();
+                    c.shortcuts = SHORTCUTS.map(str::to_owned);
+                    if let Err(e) = m.save(c, None) {
+                        m.message("恢复默认值失败", &e.to_string());
+                    }
+                },
+            );
         });
 
+        #[cfg(windows)]
+        crate::update::bind(&ui);
         self.bind_editor(&ui);
         crate::ocr::models::bind(&ui);
         self.bind_gestures(&ui);
@@ -578,6 +677,11 @@ impl Manager {
                 } => {
                     if !event.repeat && event.state.is_pressed() {
                         m.edit_key(&ui, event.physical_key);
+                    } else if !event.state.is_pressed()
+                        && index as usize == keys::SLOW
+                        && let Some(name) = keys::modifier_name(event.physical_key)
+                    {
+                        m.finish_edit(&ui, Ok(Some(name.into())));
                     }
                 }
                 WindowEvent::MouseInput {
@@ -750,6 +854,9 @@ mod tests {
             old.as_object_mut().unwrap().remove(field);
         }
         old["ocr_low_cpu"] = true.into();
+        old["shortcuts"].as_array_mut().unwrap().pop();
+        let previous: Config = serde_json::from_value(old.clone())?;
+        assert_eq!(previous.shortcuts, defaults.shortcuts);
         let keys = old["shortcuts"].as_array_mut().unwrap();
         keys.remove(3);
         keys[0] = "F3".into();

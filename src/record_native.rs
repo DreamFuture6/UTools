@@ -472,6 +472,21 @@ fn packed(a: u32, b: u32) -> u64 {
     (u64::from(a) << 32) | u64::from(b)
 }
 
+// 以 1080p 24 FPS 的 4 Mbps 为基准，小选区至少保留一半的每帧预算。
+fn original_bitrate(w: u32, h: u32, fps: f64) -> u32 {
+    let area = f64::from(w) * f64::from(h) / (1920. * 1080.);
+    (4_000_000. * area.max(0.5) * fps / 24.).clamp(1_000_000., 30_000_000.) as u32
+}
+
+#[test]
+fn original_bitrate_scales_with_frame_rate_and_limits() {
+    assert_eq!(original_bitrate(64, 64, 5.), 1_000_000);
+    assert_eq!(original_bitrate(640, 360, 24.), 2_000_000);
+    assert_eq!(original_bitrate(640, 360, 48.), 4_000_000);
+    assert_eq!(original_bitrate(1920, 1080, 24.), 4_000_000);
+    assert_eq!(original_bitrate(3840, 2160, 60.), 30_000_000);
+}
+
 fn video_type(subtype: &GUID, w: u32, h: u32, rate: u64) -> Result<IMFMediaType> {
     unsafe {
         let media = MFCreateMediaType()?;
@@ -542,11 +557,7 @@ impl Encoder {
             let w = spec.width();
             let h = spec.height();
 
-            // 1080p 24 FPS 以 4 Mbps 为参考
-            let bitrate = (u64::from(w) * u64::from(h) * 4_000_000 * u64::from(spec.fps)
-                / (1920 * 1080 * 24))
-                .clamp(500_000, 30_000_000) as u32;
-
+            let bitrate = original_bitrate(w, h, spec.fps.into());
             let stream = add_video_stream(&writer, w, h, packed(spec.fps, 1), bitrate)?;
             let audio = audio::Track::new(&writer, spec)?;
             writer.BeginWriting()?;
@@ -830,13 +841,6 @@ fn transcode(
         let short = w.min(h);
         let target = (short * scale / 100).min(limit).max(64).min(short);
         let (w, h) = (w * target / short / 2 * 2, h * target / short / 2 * 2);
-        // 限制高分辨率原片的码率基数，缩小到低档位后仍能明显减小体积。
-        let bitrate = if quality == 0 {
-            bitrate
-        } else {
-            bitrate.min(5_000_000)
-        };
-        let bitrate = (bitrate / 100 * percent).max(64_000);
 
         // speed 和输出帧率均以十分之一为单位，超限时在解码阶段抽帧。
         let rate = (frames * speed as f64).round() as u32;
@@ -845,13 +849,19 @@ fn transcode(
         } else {
             fps
         };
-        let rate = packed(rate.clamp(10, max_fps * 10), 10);
+        let rate = rate.clamp(10, max_fps * 10);
+        // 原画质裁剪、变速时按输出帧率保留预算，避免静态片段拉低全片平均码率。
+        let bitrate = if quality == 0 {
+            bitrate.max(original_bitrate(w, h, f64::from(rate) / 10.))
+        } else {
+            (bitrate.min(5_000_000) / 100 * percent).max(64_000)
+        };
         reader.SetCurrentMediaType(
             VIDEO,
             None,
             &video_type(&MFVideoFormat_NV12, w, h, decode_rate)?,
         )?;
-        let video = add_video_stream(&writer, w, h, rate, bitrate)?;
+        let video = add_video_stream(&writer, w, h, packed(rate, 10), bitrate)?;
         let video_index = u32::from(
             reader
                 .GetNativeMediaType(0, 0)?

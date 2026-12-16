@@ -3,7 +3,7 @@
         "editor.defaultFormatter": "rust-lang.rust-analyzer"
     },
     "code-runner.executorMap": {
-        "rust": "cargo run # $fileName",
+        "rust": "cargo run --release # $fileName",
         "slint": "cargo run # $fileName",
     }
 }
