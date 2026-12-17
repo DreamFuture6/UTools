@@ -1,0 +1,324 @@
+import { TextEdit, ListView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Label, Hint, ActionButton, ClickArea } from "settings-controls.slint";
+
+export struct ZoneItem { icon: int, caption: string }
+
+// 空位、文本、文件组、未知文件、文件夹、图片、音频、视频、压缩包、文档、表格、演示、代码、程序、PDF。
+component Glyph inherits Path {
+    in property <int> icon;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    stroke-line-cap: round;
+    stroke-line-join: round;
+    stroke-width: clamp(self.width / 16, 1.3px, 2.5px);
+    stroke: root.icon == 0 ? Theme.foreground.mix(Theme.background, 40%) : root.icon < 3 ? Theme.accent :
+        root.icon == 3 ? Theme.foreground.mix(Theme.background, 62%) : Theme.accents[[4,5,2,3,4,1,5,4,6,2,3][root.icon - 4]];
+    commands: [
+        "M7 12H17 M12 7V17",
+        "M4 8V4H20V8 M12 4V20 M8 20H16",
+        "M3 9V5Q3 3 5 3H10L13 6H19V9 M7 9H20Q22 9 22 11V19Q22 21 20 21H7Q5 21 5 19V11Q5 9 7 9Z M10 15H17 M13.5 12V18",
+        "M5 2H15L20 7V22H5Z M15 2V7H20 M10 11A2.3 2.3 0 1 1 13 14L12 15 M12 18V18.2",
+        "M2 6Q2 4 4 4H10L13 7H20Q22 7 22 9V18Q22 20 20 20H4Q2 20 2 18Z M2 10H22",
+        "M5 3H19Q21 3 21 5V19Q21 21 19 21H5Q3 21 3 19V5Q3 3 5 3Z M3 17L9 11L14 16L17 13L21 17 M14 8A1.5 1.5 0 1 0 17 8A1.5 1.5 0 1 0 14 8",
+        "M9 18V6L20 3V15 M9 10L20 7 M9 18A3 2.5 0 1 1 3 18A3 2.5 0 1 1 9 18 M20 15A3 2.5 0 1 1 14 15A3 2.5 0 1 1 20 15",
+        "M3 5H21V19H3Z M10 9L15 12L10 15Z",
+        "M4 3H20V21H4Z M11 3H13 M10 6H12 M12 9H14 M10 12H12 M11 15H14V18H11Z",
+        "M5 2H15L20 7V22H5Z M15 2V7H20 M9 11H16 M9 15H16 M9 18H13",
+        "M3 4H21V20H3Z M3 9H21 M3 14H21 M10 9V20",
+        "M2 4H22 M4 4V17H20V4 M12 17V21 M8 22L12 20L16 22 M8 12L11 9L14 11L17 8",
+        "M7 7L2 12L7 17 M17 7L22 12L17 17 M14 4L10 20",
+        "M3 4H21V20H3Z M3 9H21 M7 6.5H7.2 M11 6.5H11.2 M8 13L10 15L8 17 M13 17H16",
+        "M5 2H15L20 7V22H5Z M15 2V7H20 M8 17Q14 11 12 8Q10 15 17 16Q14 13 8 17Z"
+    ][root.icon];
+}
+
+export component DropZone inherits Window {
+    title: "UTools 拖拽区";
+    no-frame: true;
+    always-on-top: true;
+    background: transparent;
+    in property <int> rows: 3;
+    in property <int> columns: 3;
+    in property <length> cell: 94px;
+    width: max(184px, root.columns * root.cell + 24px);
+    height: root.rows * root.cell + 92px;
+    property <length> inset: (root.width - root.columns * root.cell) / 2;
+    in property <[ZoneItem]> items;
+    in property <int> count;
+    in property <int> vacancy: -1;
+    in-out property <int> external: -1;
+    in-out property <int> outgoing: -1;
+    in-out property <int> drag-index: -1;
+    property <length> drag-x;
+    property <length> drag-y;
+    property <bool> moving: root.drag-index >= 0;
+    property <int> target: {
+        let i = root.moving ? root.slot(root.drag-x, root.drag-y) : root.external;
+        return i == root.drag-index ? -1 : i;
+    }
+    property <bool> deleting: root.moving && root.drag-y >= root.height - 45px &&
+        root.drag-y <= root.height - 9px && root.drag-x >= 12px && root.drag-x <= root.width - 12px;
+    property <float> column: (root.drag-x - root.inset) / root.cell;
+    property <float> fraction: root.column - floor(root.column);
+    property <int> side: !root.moving || root.target < 0 || root.items[root.target].icon == 0 ? 0 :
+        root.fraction < 0.22 ? -1 : root.fraction > 0.78 ? 1 : 0;
+    in-out property <int> current: -1;
+    out property <bool> editing: root.current >= 0 && root.items[root.current].icon == 1;
+    in-out property <string> draft;
+    in-out property <[string]> members;
+    changed current => {
+        if root.current < 0 { root.draft = ""; root.members = []; keys.focus(); }
+    }
+    callback move-window();
+    callback drag-out(int) -> bool;
+    pure callback preview(int) -> string;
+    callback place(int, int, int);
+    callback clear();
+    callback open(int, int);
+    callback save(int, string);
+    forward-focus: keys;
+
+    pure function slot(x: length, y: length) -> int {
+        let col = floor((x - root.inset) / root.cell);
+        let row = floor((y - 40px) / root.cell);
+        return col >= 0 && col < root.columns && row >= 0 && row < root.rows ? row * root.columns + col : -1;
+    }
+
+    function drag(index: int, x: length, y: length) {
+        root.drag-index = index;
+        root.drag-x = x;
+        root.drag-y = y;
+    }
+
+    public function finish-drag() {
+        if root.moving && (root.deleting || root.target >= 0) {
+            root.place(root.drag-index, root.deleting ? -1 : root.target, root.side);
+        }
+        root.drag-index = -1;
+    }
+
+    public function hover(x: length, y: length, files: bool) -> int {
+        if root.outgoing >= 0 {
+            root.drag(root.outgoing, x, y);
+            return root.deleting ? root.outgoing : root.target;
+        }
+        let i = root.slot(x, y);
+        root.external = root.current >= 0 ? -1 :
+            i >= 0 && (root.items[i].icon == 0 || (files && root.items[i].icon >= 2)) ? i : root.vacancy;
+        return root.external;
+    }
+
+    Rectangle {
+        background: Theme.background;
+        border-radius: 13px;
+        border-width: 1px;
+        border-color: Theme.border;
+    }
+    keys := FocusScope {
+        capture-key-pressed(e) => {
+            if e.text == Key.Escape {
+                if root.current >= 0 { root.current = -1; } else { root.close(); }
+                return accept;
+            }
+            return reject;
+        }
+        HorizontalLayout {
+            y: 0px;
+            height: 40px;
+            padding-left: 16px;
+            padding-right: 10px;
+            spacing: 8px;
+            cross-axis-alignment: center;
+            Label {
+                text: root.current < 0 ? "拖拽区" : root.editing ? "编辑文本" : "文件组";
+                font-weight: 700;
+            }
+            if root.current < 0: Hint { text: root.count + " / " + root.items.length; }
+            Rectangle { }
+            Rectangle {
+                width: 26px;
+                height: 26px;
+                border-radius: 6px;
+                background: close.has-hover ? Theme.button-hover : transparent;
+                Path {
+                    width: 12px;
+                    height: 12px;
+                    commands: "M0 0L12 12 M12 0L0 12";
+                    stroke-width: 1.5px;
+                    stroke: Theme.muted;
+                }
+                close := ClickArea { clicked => { root.close(); } }
+            }
+        }
+        TouchArea {
+            x: 0px;
+            y: 0px;
+            width: root.width - 38px;
+            height: 40px;
+            pointer-event(e) => {
+                if e.button == PointerEventButton.left && e.kind == PointerEventKind.down { root.move-window(); }
+            }
+        }
+        if root.current < 0: Rectangle {
+            property <int> source: -1;
+            property <int> over: root.slot(area.mouse-x, area.mouse-y + area.y);
+            property <bool> occupied: self.over >= 0 && root.items[self.over].icon > 0;
+
+            for item[i] in root.items: Rectangle {
+                x: root.inset + mod(i, root.columns) * root.cell;
+                y: 40px + floor(i / root.columns) * root.cell;
+                width: root.cell;
+                height: root.cell;
+                property <bool> active: root.target == i && root.side == 0;
+                property <int> marker: root.target == i ? root.side : 0;
+                if item.icon == 2 && !area.pressed && !root.moving && root.external < 0: Tooltip {
+                    text: @markdown("\{root.preview(i)}");
+                }
+                Rectangle {
+                    y: 3px;
+                    width: root.cell - 24px;
+                    height: self.width;
+                    border-radius: self.width * 0.2;
+                    background: parent.active ? Theme.button-checked : item.icon == 0 ?
+                        Theme.foreground.mix(Theme.background, 4%) : Theme.surface;
+                    border-color: parent.active ? Theme.accent : Theme.divider;
+                    border-width: parent.active ? 2px : 1px;
+                    Glyph {
+                        width: parent.width * (item.icon == 0 ? 0.60 : 0.62);
+                        height: self.width;
+                        icon: item.icon;
+                    }
+                }
+                if self.marker != 0: Rectangle {
+                    x: parent.marker < 0 ? 0px : parent.width - self.width;
+                    height: parent.height - 12px;
+                    width: 3px;
+                    border-radius: 1.5px;
+                    background: Theme.accent;
+                }
+                Label {
+                    y: parent.height - 20px;
+                    width: parent.width - 4px;
+                    height: 18px;
+                    text: item.caption;
+                    font-size: 12px;
+                    horizontal-alignment: center;
+                    overflow: elide;
+                }
+                // 用一层底色淡化原位，避免路径随局部重绘反复混色。
+                if root.drag-index == i: Rectangle { background: Theme.background.with-alpha(0.62); }
+            }
+            trash := Rectangle {
+                y: root.height - 45px;
+                height: 36px;
+                width: root.width - 24px;
+                border-radius: 8px;
+                property <bool> clearing: clear-area.pressed && root.count > 0 &&
+                    clear-area.mouse-x >= 0px && clear-area.mouse-x < self.width &&
+                    clear-area.mouse-y >= 0px && clear-area.mouse-y < self.height;
+                property <duration> started: -1ms;
+                changed clearing => { self.started = self.clearing ? animation-tick() : -1ms; }
+                property <float> progress: self.started < 0ms || !self.clearing ? 0 :
+                    min(1, (animation-tick() - self.started) / 1s);
+                changed progress => { if self.progress == 1 { root.clear(); } }
+                property <brush> ink: root.deleting ? Theme.light : self.clearing ? Theme.foreground : Theme.muted;
+                background: root.deleting ? Theme.danger : Theme.button-hover;
+                clip: true;
+                if self.clearing: Rectangle {
+                    x: 0px;
+                    width: parent.width * trash.progress;
+                    background: Theme.danger.with-alpha(0.4);
+                }
+                HorizontalLayout {
+                    alignment: center;
+                    spacing: 6px;
+                    cross-axis-alignment: center;
+                    if root.count > 0: Path {
+                        width: 15px;
+                        height: 15px;
+                        commands: "M3 6H21 M9 6V3H15V6 M5 6L6 21H18L19 6 M10 10V17 M14 10V17";
+                        stroke-width: 1.3px;
+                        stroke: trash.ink;
+                    }
+                    Hint {
+                        text: root.count == 0 ? "拖入文件或文字" : root.deleting ? "松开移除" :
+                            trash.clearing ? "按住清空…" : clear-area.has-hover ? "长按清空全部" : "拖到这里移除";
+                        color: trash.ink;
+                    }
+                }
+                clear-area := TouchArea {
+                    enabled: root.count > 0 && !root.moving;
+                    mouse-cursor: MouseCursor.pointer;
+                }
+            }
+            area := TouchArea {
+                z: -1;
+                y: 40px;
+                height: root.height - 40px;
+                mouse-cursor: root.moving ? MouseCursor.move : parent.occupied ? MouseCursor.pointer : MouseCursor.default;
+                pointer-event(e) => {
+                    if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                        parent.source = parent.occupied ? parent.over : -1;
+                    }
+                    if e.kind == PointerEventKind.move && parent.source >= 0 &&
+                        (root.moving || abs(self.mouse-x - self.pressed-x) + abs(self.mouse-y - self.pressed-y) > 4px) {
+                        if (self.mouse-x < 0px || self.mouse-x >= self.width ||
+                            self.mouse-y < -self.y || self.mouse-y >= self.height) && root.drag-out(parent.source) {
+                            parent.source = -1;
+                            root.drag-index = -1;
+                        } else {
+                            root.drag(parent.source, self.mouse-x, self.mouse-y + self.y);
+                        }
+                    }
+                    if parent.source >= 0 && (e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel) {
+                        if e.kind == PointerEventKind.up { root.finish-drag(); }
+                        else { root.drag-index = -1; }
+                        parent.source = -1;
+                    }
+                }
+                double-clicked => { if parent.occupied { root.open(parent.over, -1); } }
+            }
+            if root.moving: Glyph {
+                x: root.drag-x - self.width / 2;
+                y: root.drag-y - self.height / 2;
+                width: clamp(root.cell * 0.55, 36px, 48px);
+                height: self.width;
+                icon: root.items[root.drag-index].icon;
+            }
+        }
+        if root.current >= 0: VerticalLayout {
+            y: 40px;
+            height: root.height - 40px;
+            padding: 10px;
+            spacing: 8px;
+            if root.editing: TextEdit {
+                text <=> root.draft;
+                init => { self.focus(); }
+            }
+            if !root.editing: ListView {
+                for name[i] in root.members: Rectangle {
+                    height: 32px;
+                    background: link.has-hover ? Theme.button-hover : transparent;
+                    Label { width: 100%; text: name; overflow: elide; }
+                    link := ClickArea { clicked => { root.open(root.current, i); } }
+                }
+            }
+            HorizontalLayout {
+                alignment: end;
+                spacing: 6px;
+                ActionButton {
+                    width: 74px;
+                    text: root.editing ? "取消" : "返回";
+                    clicked => { root.current = -1; }
+                }
+                if root.editing: ActionButton {
+                    width: 74px;
+                    text: "保存";
+                    primary: true;
+                    clicked => { root.save(root.current, root.draft); root.current = -1; }
+                }
+            }
+        }
+    }
+}

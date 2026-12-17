@@ -212,6 +212,13 @@ impl Manager {
             .renderer_name("software".into())
             .with_winit_custom_application_handler(RenderHandler(self.gates.clone()));
 
+        // winit 创建隐藏窗口时也会注册任务栏按钮，只在设置窗口显示后启用。
+        #[cfg(windows)]
+        let selector = selector.with_winit_window_attributes_hook(|attrs| {
+            use winit::platform::windows::WindowAttributesExtWindows;
+            attrs.with_skip_taskbar(true)
+        });
+
         #[cfg(target_os = "linux")]
         let selector = {
             use winit::platform::x11::EventLoopBuilderExtX11;
@@ -700,6 +707,7 @@ impl Pin {
             .window()
             .with_winit_window(|w| -> Result<()> {
                 if self.gate.native_id.get() != Some(w.id()) {
+                    #[cfg(not(windows))]
                     pin_native::prepare(w)?;
                     #[cfg(windows)]
                     pin_native::protect(w, self.record.borrow().size());
@@ -733,7 +741,7 @@ impl Pin {
             let ui = self.ui.clone_strong();
             slint::spawn_local(async move {
                 if let Ok(w) = ui.window().winit_window().await {
-                    crate::utils::disable_animation(&w);
+                    crate::utils::prepare_tool_window(&w);
                 } else {
                     notify("显示贴图失败", "无法创建原生窗口");
                     return;
@@ -957,6 +965,7 @@ impl Pin {
 }
 
 // 原生窗口接口
+pub(crate) use pin_native::cursor_position;
 mod pin_native {
     use crate::Result;
 
@@ -1108,12 +1117,6 @@ mod pin_native {
             assert_eq!(position(20, 25, 60, 64, 0), (20, 25, 80, 89));
             DestroyWindow(h);
         }
-    }
-
-    #[cfg(target_os = "windows")]
-    pub fn prepare(window: &Window) -> Result<()> {
-        crate::utils::prepare_tool_window(window);
-        Ok(())
     }
 
     #[cfg(target_os = "windows")]

@@ -57,6 +57,10 @@ pub struct Config {
     pub groups: Vec<Group>,
     pub excluded: Vec<String>,
     pub triggers: [Trigger; 8],
+    pub zone_enabled: bool,
+    pub zone_shake: bool,
+    pub zone_rows: u8,
+    pub zone_columns: u8,
 }
 
 pub fn matches_app(rule: &str, exe: &str) -> bool {
@@ -70,6 +74,10 @@ pub fn matches_app(rule: &str, exe: &str) -> bool {
 }
 
 impl Config {
+    pub fn shake_enabled(&self) -> bool {
+        self.zone_enabled && self.zone_shake
+    }
+
     pub fn list(&self, group: Option<usize>) -> &[Action] {
         match group {
             Some(i) => &self.groups[i].actions,
@@ -104,6 +112,9 @@ impl Config {
     }
 
     pub fn validate(&mut self) -> Result<()> {
+        if !(2..=10).contains(&self.zone_rows) || !(2..=10).contains(&self.zone_columns) {
+            return Err("拖拽区行列数应为 2 到 10".into());
+        }
         if !(1..=10).contains(&self.width)
             || !(8..=72).contains(&self.font)
             || !(0..=500).contains(&self.offset)

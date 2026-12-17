@@ -1,4 +1,4 @@
-use super::{Manager, default_action_enabled, themed};
+use super::{Manager, default_action_enabled, show_child, themed};
 use crate::{
     ActionRowData, GestureDialog, GestureIcon, GesturePrefs, GroupDialog, Instruction,
     MouseSettings, Result, Settings, TargetApp,
@@ -6,16 +6,10 @@ use crate::{
         self, Action, Commands, Config, Group, OPS,
         recognizer::{self, SIGNS},
     },
-    utils::focus_window,
+    utils::model,
 };
-use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, SharedString};
 use std::{cell::RefCell, fmt::Write, rc::Rc};
-
-type Dialog<T> = Rc<RefCell<Option<T>>>;
-
-fn model<T: Clone + 'static>(items: impl Iterator<Item = T>) -> ModelRc<T> {
-    Rc::new(VecModel::from(items.collect::<Vec<_>>())).into()
-}
 
 fn icons() -> ModelRc<GestureIcon> {
     model(SIGNS.iter().map(|&(name, raw)| {
@@ -212,7 +206,7 @@ impl Manager {
     #[cfg(windows)]
     fn apply_gestures_inner(&self, c: &Config) -> Result<()> {
         let mut listener = self.listener.borrow_mut();
-        if !c.enabled && !c.triggers.iter().any(|t| t.enabled) {
+        if !c.enabled && !c.shake_enabled() && !c.triggers.iter().any(|t| t.enabled) {
             listener.take();
         } else if let Some(active) = listener.as_ref() {
             active.update(c);
@@ -310,16 +304,14 @@ impl Manager {
             m.update_action(i, Some(delta));
         });
         let m = self.clone();
-        let action = Dialog::default();
         g.on_edit_action(move |i| {
-            if let Err(e) = m.edit_action(i, &action) {
+            if let Err(e) = m.edit_action(i) {
                 m.message("打开动作失败", &e.to_string());
             }
         });
         let m = self.clone();
-        let group = Dialog::default();
         g.on_edit_group(move |i| {
-            if let Err(e) = m.edit_group(i, &group) {
+            if let Err(e) = m.edit_group(i) {
                 m.message("打开分组失败", &e.to_string());
             }
         });
@@ -360,7 +352,7 @@ impl Manager {
         });
     }
 
-    fn edit_group(self: &Rc<Self>, index: i32, slot: &Dialog<GroupDialog>) -> Result<()> {
+    fn edit_group(self: &Rc<Self>, index: i32) -> Result<()> {
         let Some(ui) = self.window.borrow().upgrade() else {
             return Ok(());
         };
@@ -409,7 +401,7 @@ impl Manager {
             }
             true
         });
-        show_dialog(&ui, dialog, slot)
+        show_child(Some(&ui), dialog)
     }
 
     fn update_action(&self, i: i32, delta: Option<i32>) {
@@ -436,7 +428,7 @@ impl Manager {
         }
     }
 
-    fn edit_action(self: &Rc<Self>, index: i32, slot: &Dialog<GestureDialog>) -> Result<()> {
+    fn edit_action(self: &Rc<Self>, index: i32) -> Result<()> {
         let Some(ui) = self.window.borrow().upgrade() else {
             return Ok(());
         };
@@ -448,7 +440,7 @@ impl Manager {
         bind_steps(&dialog);
         if kind >= 2 {
             self.bind_trigger(&dialog, trigger_index(kind, index));
-            return show_dialog(&ui, dialog, slot);
+            return show_child(Some(&ui), dialog);
         }
         let idx = group_index(&g, &self.config.borrow().mouse);
         {
@@ -520,7 +512,7 @@ impl Manager {
                 m.save(c, Some(super::SHORTCUTS.len() + i))
             }
         });
-        show_dialog(&ui, dialog, slot)
+        show_child(Some(&ui), dialog)
     }
 
     fn bind_trigger(self: &Rc<Self>, d: &GestureDialog, index: usize) {
@@ -565,24 +557,6 @@ fn bind_save(d: &GestureDialog, save: impl Fn(&GestureDialog) -> Result<()> + 's
         }
         true
     });
-}
-
-fn show_dialog<T: ComponentHandle + 'static>(ui: &Settings, d: T, slot: &Dialog<T>) -> Result<()> {
-    let parent = ui.as_weak();
-    let owner = Rc::downgrade(slot);
-    d.window().on_close_requested(move || {
-        if let Some(ui) = parent.upgrade() {
-            super::enable(&ui, true);
-            focus_window(ui.window());
-        }
-        if let Some(slot) = owner.upgrade() {
-            slot.take();
-        }
-        slint::CloseRequestResponse::HideWindow
-    });
-    super::show_child(Some(ui), &d)?;
-    slot.replace(Some(d));
-    Ok(())
 }
 
 fn step(op: i32) -> Instruction {

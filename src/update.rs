@@ -12,6 +12,7 @@ use tempfile::NamedTempFile;
 const REPO: &str = "/DreamFuture6/UTools";
 thread_local! {
     static BUSY: Cell<bool> = const { Cell::new(false) };
+    static PROGRESS: Cell<i32> = const { Cell::new(-1) };
     static AVAILABLE: RefCell<String> = const { RefCell::new(String::new()) };
     static SETTINGS: RefCell<slint::Weak<Settings>> = Default::default();
     static PENDING: Cell<Option<NamedTempFile>> = const { Cell::new(None) };
@@ -47,7 +48,7 @@ fn release() -> Result<String> {
         "github.com",
         &format!("{REPO}/releases.atom"),
         2 << 20,
-        |chunk| {
+        |chunk, _, _| {
             data.extend_from_slice(chunk);
             Ok(())
         },
@@ -55,13 +56,29 @@ fn release() -> Result<String> {
     latest(std::str::from_utf8(&data)?)
 }
 
+fn progress(percent: i32) {
+    PROGRESS.set(percent);
+    if let Some(ui) = SETTINGS.with_borrow(slint::Weak::upgrade) {
+        ui.set_update_progress(percent);
+    }
+}
+
 fn download(tag: &str) -> Result<NamedTempFile> {
     use std::io::{Read, Seek};
     let exe = std::env::current_exe()?;
     let mut file = NamedTempFile::new_in(exe.parent().unwrap())?;
     let path = format!("{REPO}/releases/download/{tag}/UTools.exe");
-    get("github.com", &path, 128 << 20, |data| {
-        Ok(file.write_all(data)?)
+    let mut last = 0;
+    get("github.com", &path, 128 << 20, |data, received, total| {
+        file.write_all(data)?;
+        if let Some(total) = total.filter(|&n| n > 0) {
+            let percent = (received * 100 / total).min(99) as i32;
+            if percent > last {
+                last = percent;
+                let _ = slint::invoke_from_event_loop(move || progress(percent));
+            }
+        }
+        Ok(())
     })?;
     file.as_file().sync_all()?;
     file.rewind()?;
@@ -90,13 +107,17 @@ fn background<T: Send + 'static>(
             BUSY.set(false);
             match result {
                 Ok(data) => done(data),
-                Err(e) if manual => prompt(None, "更新失败", &e, "", true, || {}),
+                Err(e) if manual => {
+                    progress(-1);
+                    prompt(None, "更新失败", &e, "", true, || {});
+                }
                 _ => {}
             }
         });
     }) {
         BUSY.set(false);
         if manual {
+            progress(-1);
             notify("更新失败", &e.to_string());
         }
     }
@@ -105,6 +126,7 @@ fn background<T: Send + 'static>(
 pub fn bind(ui: &Settings) {
     SETTINGS.with_borrow_mut(|slot| *slot = ui.as_weak());
     ui.set_can_update(true);
+    ui.set_update_progress(PROGRESS.get());
     ui.set_update_version(AVAILABLE.with_borrow(|tag| tag.as_str().into()));
     ui.on_check_update(|| {
         let tag = AVAILABLE.with_borrow(Clone::clone);
@@ -120,10 +142,12 @@ pub fn bind(ui: &Settings) {
             "确认更新",
             false,
             move || {
+                progress(0);
                 background(
                     true,
                     move || download(&tag),
                     |file| {
+                        progress(100);
                         PENDING.set(Some(file));
                         let _ = slint::quit_event_loop();
                     },
@@ -145,7 +169,11 @@ fn report(manual: bool, tag: String) {
         }
         let message = format!("UTools {tag} 已发布，可在「配置 → 关于」中点击「立即更新」。");
         AVAILABLE.with_borrow_mut(|v| *v = tag);
-        prompt(ui.as_ref(), "发现新版本", &message, "", false, || {});
+        if manual {
+            prompt(ui.as_ref(), "发现新版本", &message, "", false, || {});
+        } else {
+            notify("发现新版本", &message);
+        }
     } else if manual {
         prompt(
             ui.as_ref(),
@@ -158,23 +186,22 @@ fn report(manual: bool, tag: String) {
     }
 }
 
-pub fn init() {
+pub fn updated_pid() -> Option<u32> {
     let mut args = std::env::args_os().skip(1);
-    if args.next().as_deref() == Some("--updated".as_ref())
-        && let Some(pid) = args.next().and_then(|p| p.to_str()?.parse::<u32>().ok())
-    {
+    (args.next()? == "--updated").then_some(())?;
+    args.next()?.to_str()?.parse().ok()
+}
+
+pub fn init() {
+    if let Some(pid) = updated_pid() {
         if let Ok(exe) = std::env::current_exe() {
             slint::Timer::single_shot(std::time::Duration::from_secs(2), move || {
                 let _ = fs::remove_file(exe.with_extension(format!("exe.{pid}.old")));
             });
         }
-        prompt(
-            None,
+        notify(
             "更新完成",
             concat!("已更新至 UTools v", env!("CARGO_PKG_VERSION")),
-            "",
-            false,
-            || {},
         );
     } else {
         check(false);

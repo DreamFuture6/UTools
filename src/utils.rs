@@ -1,15 +1,17 @@
 use crate::{Capture, Result};
-use slint::winit_030::WinitWindowAccessor;
-use slint::{Image, PhysicalPosition, Rgba8Pixel, SharedPixelBuffer};
+use slint::winit_030::{WinitWindowAccessor, winit::window::Window};
+use slint::{Image, ModelRc, PhysicalPosition, Rgba8Pixel, SharedPixelBuffer, VecModel};
 use xcap::image::{RgbaImage, imageops};
 
-#[cfg(target_os = "windows")]
-use slint::winit_030::winit::window::Window;
 #[cfg(target_os = "windows")]
 use windows::Win32::{
     Foundation::{HWND, RPC_E_CHANGED_MODE},
     System::WinRT::{RO_INIT_TYPE, RoInitialize, RoUninitialize},
 };
+
+pub(crate) fn model<T: Clone + 'static>(items: impl Iterator<Item = T>) -> ModelRc<T> {
+    ModelRc::new(VecModel::from(items.collect::<Vec<_>>()))
+}
 
 // 将 RGBA 图像转换为 Slint 图像
 pub(crate) fn image_for_ui(image: &RgbaImage) -> Image {
@@ -108,21 +110,88 @@ pub(crate) fn focus_window(window: &slint::Window) {
     window.with_winit_window(|w| w.focus_window());
 }
 
+pub(crate) fn cursor_position(window: &slint::Window) -> PhysicalPosition {
+    match crate::pin::cursor_position() {
+        Ok(slint::WindowPosition::Physical(p)) => p,
+        Ok(slint::WindowPosition::Logical(p)) => p.to_physical(window.scale_factor()),
+        Err(_) => window.position(),
+    }
+}
+
+// 桌面物理坐标下的可用区域和所在屏幕的缩放比例。
+pub(crate) fn work_area(w: &Window, pos: PhysicalPosition) -> Option<(i32, i32, i32, i32, f32)> {
+    let m = w
+        .available_monitors()
+        .find(|m| {
+            let (p, s) = (m.position(), m.size());
+            (p.x..p.x + s.width as i32).contains(&pos.x)
+                && (p.y..p.y + s.height as i32).contains(&pos.y)
+        })
+        .or_else(|| w.current_monitor())?;
+    let scale = m.scale_factor() as f32;
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::{Foundation::POINT, Graphics::Gdi::*};
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let pt = POINT { x: pos.x, y: pos.y };
+        if unsafe { GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mut info) }
+            != 0
+        {
+            let r = info.rcWork;
+            return Some((r.left, r.top, r.right - r.left, r.bottom - r.top, scale));
+        }
+    }
+    let (p, s) = (m.position(), m.size());
+    Some((p.x, p.y, s.width as i32, s.height as i32, scale))
+}
+
 // 工具窗口不显示任务栏图标和系统阴影。
 #[cfg(target_os = "windows")]
 pub(crate) fn prepare_tool_window(window: &Window) {
     use slint::winit_030::winit::platform::windows::WindowExtWindows;
+    use windows_sys::Win32::{
+        Foundation::*,
+        Graphics::Dwm::*,
+        UI::{
+            Shell::{DefSubclassProc, SetWindowSubclass},
+            WindowsAndMessaging::*,
+        },
+    };
 
-    disable_animation(window);
-    window.set_skip_taskbar(true);
+    // winit 显隐窗口时会重写扩展样式，保留工具窗口标记，避免系统重新添加任务栏按钮。
+    fn tool_style(style: u32) -> u32 {
+        (style & !WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW
+    }
+    unsafe extern "system" fn keep_style(
+        h: HWND,
+        msg: u32,
+        wp: WPARAM,
+        lp: LPARAM,
+        _: usize,
+        _: usize,
+    ) -> LRESULT {
+        unsafe {
+            if msg == WM_STYLECHANGING && wp as i32 == GWL_EXSTYLE {
+                let style = &mut *(lp as *mut STYLESTRUCT);
+                style.styleNew = tool_style(style.styleNew);
+            } else if msg == WM_NCDESTROY {
+                RemovePropW(h, windows_sys::core::w!("UTools.DropZone"));
+            }
+            DefSubclassProc(h, msg, wp, lp)
+        }
+    }
+
     window.set_undecorated_shadow(false);
-}
-
-#[cfg(windows)]
-pub fn disable_animation(window: &Window) {
-    use windows_sys::Win32::Graphics::Dwm::*;
     if let Ok(hwnd) = win32_handle(window) {
         unsafe {
+            let style = GetWindowLongW(hwnd.0, GWL_EXSTYLE) as u32;
+            if style != tool_style(style) {
+                SetWindowSubclass(hwnd.0, Some(keep_style), 1, 0);
+                SetWindowLongW(hwnd.0, GWL_EXSTYLE, tool_style(style) as i32);
+            }
             DwmSetWindowAttribute(
                 hwnd.0,
                 DWMWA_TRANSITIONS_FORCEDISABLED as u32,
@@ -131,6 +200,12 @@ pub fn disable_animation(window: &Window) {
             );
         }
     }
+}
+
+#[cfg(windows)]
+pub(crate) fn wide_path(path: &std::path::Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    path.as_os_str().encode_wide().chain([0]).collect()
 }
 
 #[cfg(target_os = "windows")]

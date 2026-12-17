@@ -4,7 +4,7 @@ pub fn get(
     host: &str,
     path: &str,
     limit: u64,
-    mut write: impl FnMut(&[u8]) -> Result<()>,
+    mut write: impl FnMut(&[u8], u64, Option<u64>) -> Result<()>,
 ) -> Result<u64> {
     use std::{
         ffi::c_void,
@@ -101,7 +101,7 @@ pub fn get(
         if received > limit {
             return Err("下载内容超过预期大小".into());
         }
-        write(&buf[..n as usize])?;
+        write(&buf[..n as usize], received, expected)?;
     }
     if expected.is_some_and(|n| n != received) || (path.ends_with(".exe") && expected.is_none()) {
         return Err("下载文件长度不符".into());

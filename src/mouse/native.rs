@@ -211,9 +211,16 @@ fn fullscreen(hwnd: HWND, screen: RECT) -> bool {
 const SAMPLE_STEP: f32 = 4.;
 const MAX_LENGTH: f32 = 4096.;
 
+// 窗口指令作用于目标窗口，亮度指令始终使用触发时的屏幕。
+#[derive(Clone, Copy, Default)]
+struct Target {
+    window: isize,
+    monitor: isize,
+}
+
 struct Stroke {
     config: Arc<Config>,
-    target: HWND,
+    target: Target,
     group: Option<usize>,
     screen: RECT,
     points: Vec<Point>,
@@ -224,8 +231,9 @@ struct Stroke {
     released: Option<Instant>,
 }
 
-fn monitor(pt: POINT) -> Option<RECT> {
-    monitor_rect(unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) })
+fn monitor(pt: POINT) -> Option<(isize, RECT)> {
+    let handle = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
+    Some((handle as isize, monitor_rect(handle)?))
 }
 
 fn monitor_rect(handle: HMONITOR) -> Option<RECT> {
@@ -244,18 +252,25 @@ fn allowed(config: &Config, target: HWND, exe: &str) -> bool {
     }
 }
 
+fn ignores_mouse(hwnd: HWND) -> bool {
+    unsafe {
+        !GetPropW(hwnd, w!("UTools.Pin")).is_null()
+            || !GetPropW(hwnd, w!("UTools.DropZone")).is_null()
+    }
+}
+
 impl Stroke {
     fn begin(pt: POINT, config: Arc<Config>) -> Option<Self> {
         unsafe {
             let target = GetAncestor(WindowFromPoint(pt), GA_ROOT);
-            if !GetPropW(target, w!("UTools.Pin")).is_null() {
+            if ignores_mouse(target) {
                 return None;
             }
             let exe = program(target)?;
             if !allowed(&config, target, &exe) {
                 return None;
             }
-            let screen = monitor(pt)?;
+            let (monitor, screen) = monitor(pt)?;
             let foreground = GetForegroundWindow();
             if fullscreen(target, screen) || foreground != target && fullscreen(foreground, screen)
             {
@@ -263,7 +278,10 @@ impl Stroke {
             }
             let cursor = (pt.x as f32, pt.y as f32);
             Some(Self {
-                target,
+                target: Target {
+                    window: target as isize,
+                    monitor,
+                },
                 group: config.group(&exe),
                 config,
                 screen,
@@ -327,8 +345,56 @@ impl Stroke {
     }
 }
 
+struct Shake {
+    anchor: POINT,
+    direction: i32,
+    turns: u8,
+    start: Instant,
+}
+
+impl Shake {
+    fn begin(pt: POINT) -> Option<Self> {
+        // 只跟踪从资源管理器或桌面的文件视图开始的左键拖动。
+        let mut hwnd = unsafe { WindowFromPoint(pt) };
+        while !hwnd.is_null() {
+            if window_class(hwnd) == "SHELLDLL_DefView" {
+                return Some(Self {
+                    anchor: pt,
+                    direction: 0,
+                    turns: 0,
+                    start: Instant::now(),
+                });
+            }
+            hwnd = unsafe { GetAncestor(hwnd, GA_PARENT) };
+        }
+        None
+    }
+
+    fn moved(&mut self, pt: POINT) -> bool {
+        let (x, y) = (pt.x - self.anchor.x, pt.y - self.anchor.y);
+        if x.abs().max(y.abs()) < 32 {
+            return false;
+        }
+        let dir = if x.abs() >= y.abs() {
+            x.signum()
+        } else {
+            2 * y.signum()
+        };
+        self.anchor = pt;
+        if self.direction == -dir && self.start.elapsed() <= Duration::from_millis(800) {
+            self.turns += 1;
+        } else if self.direction != dir || self.turns == 0 {
+            self.start = Instant::now();
+            self.turns = 0;
+        }
+        self.direction = dir;
+        self.turns >= 3
+    }
+}
+
 #[derive(Default)]
 struct Zones {
+    shake: Option<Shake>,
     corner: Option<(i32, i32, usize)>, // 屏幕原点和角落编号
     middle: bool,
     wheel: Option<(usize, i32)>,
@@ -398,7 +464,7 @@ enum Event {
     Idle,
     Click(bool),
     Draw(overlay::Frame),
-    End(Option<(isize, Action)>),
+    End(Option<(Target, Action)>),
 }
 
 impl State {
@@ -419,7 +485,7 @@ impl State {
             } else if !s.expired()
                 && let Some(a) = s.action()
             {
-                return Event::End(Some((s.target as isize, a.clone())));
+                return Event::End(Some((s.target, a.clone())));
             }
             return Event::End(None);
         }
@@ -436,7 +502,7 @@ impl State {
         if !c.triggers[range].iter().any(|t| t.enabled) {
             return false;
         }
-        let Some(screen) = monitor(pt) else {
+        let Some((monitor, screen)) = monitor(pt) else {
             return false;
         };
         let Some((i, dir)) = self.zones.hit(screen, pt, msg, delta) else {
@@ -448,7 +514,7 @@ impl State {
         }
         let target = unsafe { GetForegroundWindow() };
         if fullscreen(target, screen)
-            || unsafe { !GetPropW(target, w!("UTools.Pin")).is_null() }
+            || ignores_mouse(target)
             || !c.excluded.is_empty()
                 && program(target).is_some_and(|exe| !allowed(c, target, &exe))
         {
@@ -460,7 +526,10 @@ impl State {
             1
         };
         if count > 0 {
-            let target = target as isize;
+            let target = Target {
+                window: target as isize,
+                monitor,
+            };
             let commands = trigger.actions[dir].clone();
             let _ = self.tray.upgrade_in_event_loop(move |tray| {
                 for _ in 1..count {
@@ -477,6 +546,28 @@ impl State {
 
     fn input(&mut self, msg: u32, pt: POINT, delta: i16) -> bool {
         match msg {
+            WM_LBUTTONDOWN if self.config.shake_enabled() => self.zones.shake = Shake::begin(pt),
+            WM_LBUTTONUP => self.zones.shake = None,
+            WM_MOUSEMOVE if self.zones.shake.as_mut().is_some_and(|s| s.moved(pt)) => {
+                self.zones.shake = None;
+                // 文件拖放由 OLE 捕获鼠标，排除文件视图本身的框选操作。
+                let mut info = GUITHREADINFO {
+                    cbSize: size_of::<GUITHREADINFO>() as u32,
+                    ..Default::default()
+                };
+                if self.config.shake_enabled()
+                    && unsafe { GetGUIThreadInfo(0, &mut info) } != 0
+                    && !info.hwndCapture.is_null()
+                    && !matches!(
+                        window_class(info.hwndCapture).as_str(),
+                        "SysListView32" | "DirectUIHWND" | "SHELLDLL_DefView"
+                    )
+                {
+                    let _ = self
+                        .tray
+                        .upgrade_in_event_loop(|tray| tray.invoke_show_zone());
+                }
+            }
             WM_MBUTTONUP => return std::mem::take(&mut self.zones.middle),
             WM_MOUSEMOVE | WM_MOUSEWHEEL | WM_MBUTTONDOWN
                 if self.stroke.is_none() && !self.cancelled =>
@@ -523,6 +614,8 @@ unsafe extern "system" fn mouse_proc(code: i32, msg: WPARAM, data: LPARAM) -> LR
             && matches!(
                 msg as u32,
                 WM_MOUSEMOVE
+                    | WM_LBUTTONDOWN
+                    | WM_LBUTTONUP
                     | WM_RBUTTONDOWN
                     | WM_RBUTTONUP
                     | WM_MOUSEWHEEL
@@ -653,7 +746,7 @@ fn sleep_pc() -> Result<()> {
     Ok(())
 }
 
-fn system(arg: &str, hwnd: HWND) -> Result<()> {
+fn system(arg: &str, monitor: isize) -> Result<()> {
     use std::{os::windows::process::CommandExt, process::Command};
     use windows_sys::Win32::System::Shutdown::LockWorkStation;
     let key = match arg {
@@ -669,7 +762,6 @@ fn system(arg: &str, hwnd: HWND) -> Result<()> {
             };
         }
         "BrightnessUp" | "BrightnessDown" => {
-            let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) } as isize;
             let up = arg == "BrightnessUp";
             thread::Builder::new().spawn(move || {
                 if !brightness(monitor as HMONITOR, up) {
@@ -705,6 +797,37 @@ fn system(arg: &str, hwnd: HWND) -> Result<()> {
     Ok(())
 }
 
+fn monitor_instance(monitor: HMONITOR) -> Option<String> {
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    let mut device = DISPLAY_DEVICEW {
+        cb: size_of::<DISPLAY_DEVICEW>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        if GetMonitorInfoW(monitor, &mut info.monitorInfo) == 0 {
+            return None;
+        }
+        for i in 0.. {
+            if EnumDisplayDevicesW(
+                info.szDevice.as_ptr(),
+                i,
+                &mut device,
+                EDD_GET_DEVICE_INTERFACE_NAME,
+            ) == 0
+            {
+                break;
+            }
+            if device.StateFlags & DISPLAY_DEVICE_ACTIVE != 0 {
+                let path = String::from_utf16_lossy(&device.DeviceID);
+                let (id, _) = path.strip_prefix(r"\\?\")?.split_once("#{")?;
+                return Some(id.replace('#', "\\"));
+            }
+        }
+    }
+    None
+}
+
 fn brightness(monitor: HMONITOR, up: bool) -> bool {
     use std::{os::windows::process::CommandExt, process::Command};
     use windows_sys::Win32::Devices::Display::*;
@@ -736,11 +859,22 @@ fn brightness(monitor: HMONITOR, up: bool) -> bool {
             }
         }
     }
-    // 内置屏幕通常只提供 WMI 亮度接口。
+    // WMI 只匹配目标实例，外接屏不支持 DDC/CI 时不能误调内置屏。
+    let id = monitor_instance(monitor);
+    if id.is_none() && unsafe { GetSystemMetrics(SM_CMONITORS) } > 1 {
+        return false;
+    }
     let delta = if up { 10 } else { -10 };
     Command::new("powershell.exe").creation_flags(CREATE_NO_WINDOW)
+        .env("UTOOLS_MONITOR", id.unwrap_or_default())
         .args(["-NoProfile", "-NonInteractive", "-Command"])
-        .arg(format!(r#"$ErrorActionPreference='Stop'; $b=Get-WmiObject -Namespace root\wmi -Class WmiMonitorBrightness -Filter 'Active=true'; if (!$b) {{exit 1}}; $m=Get-WmiObject -Namespace root\wmi -Class WmiMonitorBrightnessMethods -Filter 'Active=true'; exit $m.WmiSetBrightness(0,[Math]::Min(100,[Math]::Max(0,[int]$b.CurrentBrightness+({delta})))).ReturnValue"#))
+        .arg(format!(r#"$ErrorActionPreference='Stop'
+$b=@(Get-WmiObject -Namespace root\wmi -Class WmiMonitorBrightness -Filter 'Active=true' |
+    Where-Object {{ !$env:UTOOLS_MONITOR -or ($_.InstanceName -replace '_\d+$','') -eq $env:UTOOLS_MONITOR }})
+if ($b.Count -ne 1) {{exit 1}}
+$m=Get-WmiObject -Namespace root\wmi -Class WmiMonitorBrightnessMethods -Filter 'Active=true' |
+    Where-Object InstanceName -eq $b[0].InstanceName
+exit $m.WmiSetBrightness(0,[Math]::Min(100,[Math]::Max(0,[int]$b[0].CurrentBrightness+({delta})))).ReturnValue"#))
         .status().is_ok_and(|s| s.success())
 }
 
@@ -780,11 +914,31 @@ fn can_manage_window(hwnd: HWND) -> bool {
 
 pub fn hotkey(tray: AppTray, action: Action) {
     let hwnd = unsafe { GetForegroundWindow() };
+    let mut pt = POINT::default();
+    let monitor = unsafe {
+        if GetCursorPos(&mut pt) != 0 {
+            MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST)
+        } else {
+            MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+        }
+    };
+    run_hotkey(
+        tray,
+        action,
+        Target {
+            window: hwnd as isize,
+            monitor: monitor as isize,
+        },
+    );
+}
+
+fn run_hotkey(tray: AppTray, action: Action, target: Target) {
+    let hwnd = target.window as HWND;
     let screen = monitor_rect(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) });
     if screen.is_some_and(|screen| fullscreen(hwnd, screen)) {
         return;
     }
-    let target = hwnd as isize;
+
     // 转发按键前等待触发键松开，避免把原组合键的 Ctrl、Alt、Shift 一并发送出去。
     if action.commands.iter().any(|row| {
         matches!(row[0].as_str(), "SendKeys" | "Text")
@@ -798,9 +952,9 @@ pub fn hotkey(tray: AppTray, action: Action) {
             let weak = tray.as_weak();
             slint::Timer::single_shot(Duration::from_millis(20), move || {
                 if let Some(tray) = weak.upgrade()
-                    && unsafe { GetForegroundWindow() } as isize == target
+                    && unsafe { GetForegroundWindow() } as isize == target.window
                 {
-                    hotkey(tray, action);
+                    run_hotkey(tray, action, target);
                 }
             });
             return;
@@ -809,10 +963,10 @@ pub fn hotkey(tray: AppTray, action: Action) {
     execute(tray, target, action.commands.into_iter());
 }
 
-fn execute(tray: AppTray, target: isize, mut commands: std::vec::IntoIter<Vec<String>>) {
+fn execute(tray: AppTray, target: Target, mut commands: std::vec::IntoIter<Vec<String>>) {
     #[allow(unused_imports)]
     use slint::ComponentHandle;
-    let hwnd = target as HWND;
+    let hwnd = target.window as HWND;
     if unsafe { !GetPropW(hwnd, w!("UTools.Pin")).is_null() } {
         return;
     }
@@ -905,7 +1059,7 @@ fn execute(tray: AppTray, target: isize, mut commands: std::vec::IntoIter<Vec<St
                     }
                 }
                 "System" => {
-                    if let Err(e) = system(arg, hwnd) {
+                    if let Err(e) = system(arg, target.monitor) {
                         notify("系统操作失败", &e.to_string());
                         return;
                     }
@@ -931,7 +1085,7 @@ mod tests {
     fn stroke() -> Stroke {
         Stroke {
             config: Arc::default(),
-            target: null_mut(),
+            target: Target::default(),
             group: None,
             screen: RECT::default(),
             points: vec![(100., 100.)],
@@ -941,6 +1095,24 @@ mod tests {
             dirty: false,
             released: None,
         }
+    }
+
+    #[test]
+    fn shake_needs_quick_reversals() {
+        let mut shake = Shake {
+            anchor: POINT::default(),
+            direction: 0,
+            turns: 0,
+            start: Instant::now(),
+        };
+        for x in [3, -2, 32, 64, 96, 64, 96] {
+            assert!(!shake.moved(POINT { x, y: 0 }));
+        }
+        shake.start -= Duration::from_secs(1);
+        for x in [64, 96, 64] {
+            assert!(!shake.moved(POINT { x, y: 0 }));
+        }
+        assert!(shake.moved(POINT { x: 96, y: 0 }));
     }
 
     #[test]

@@ -12,7 +12,8 @@ use slint::winit_030::winit::{
 const GLOBAL: usize = 4;
 pub const PIN: usize = 6;
 const FORMAT: usize = 9;
-pub const SLOW: usize = SHORTCUTS.len() - 1;
+pub const SLOW: usize = 12;
+pub const ZONE: usize = 13;
 pub type Shortcuts = [String; SHORTCUTS.len()];
 
 pub fn modifier_name(key: PhysicalKey) -> Option<&'static str> {
@@ -72,10 +73,14 @@ fn normalize(name: &str) -> Result<String> {
 
 impl super::Config {
     pub(super) fn validate_keys(&mut self) -> Result<()> {
+        let migrate = self.shortcuts[ZONE].is_empty();
         let mut used =
             std::collections::HashSet::with_capacity(SHORTCUTS.len() + self.hotkeys.len());
         let duplicate = |key: &str| format!("快捷键「{key}」已用于其他操作，请换一个组合。");
         for (i, key) in self.shortcuts.iter_mut().enumerate() {
+            if migrate && i == ZONE {
+                continue;
+            }
             let special = matches!(i, PIN | FORMAT) && *key == SHORTCUTS[i]
                 || i == SLOW
                     && matches!(key.as_str(), "Ctrl" | "Shift" | "Alt")
@@ -104,6 +109,14 @@ impl super::Config {
             }) {
                 return Err("热键不能发送自身的组合键".into());
             }
+        }
+        // 老配置可能已经将 F4 分配给其它快捷键或自定义全局热键。
+        if migrate {
+            self.shortcuts[ZONE] = [SHORTCUTS[ZONE], "Shift+F4", "Ctrl+Shift+F4", "Shift+Alt+F4"]
+                .into_iter()
+                .find(|k| !used.contains(k))
+                .ok_or("拖拽区快捷键已被占用")?
+                .into();
         }
         Ok(())
     }
@@ -159,7 +172,10 @@ impl Bindings {
                 .map(|a| (cfg!(windows) && a.enabled).then_some(&a.sign)),
         );
         for (i, name) in names.enumerate() {
-            let local = (GLOBAL..SHORTCUTS.len()).contains(&i);
+            if i == ZONE && !c.mouse.zone_enabled {
+                continue;
+            }
+            let local = (GLOBAL..ZONE).contains(&i);
             if local && !check_local {
                 continue;
             }

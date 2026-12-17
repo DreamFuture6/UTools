@@ -46,7 +46,7 @@ fn download(dir: &Path, mut progress: impl FnMut(i32)) -> Result<()> {
             "/DreamFuture6/UTools/dfcf9c85598d568d4257f840cfd84f5df5011b4e/assets/ocr/{name}"
         );
         let mut file = tempfile::Builder::new().suffix(".part").tempfile_in(dir)?;
-        let received = crate::http::get("raw.githubusercontent.com", &url, size, |data| {
+        let received = crate::http::get("raw.githubusercontent.com", &url, size, |data, _, _| {
             file.write_all(data)?;
             done += data.len() as u64;
             let percent = (done * 100 / total).min(99) as i32;

@@ -16,6 +16,7 @@ use utils::notify;
 
 mod annotation;
 mod capture;
+mod drop_zone;
 #[cfg(windows)]
 mod http;
 mod mouse;
@@ -54,6 +55,22 @@ fn main() -> Result<()> {
         notify("UTools", "程序已在运行，请通过系统托盘访问");
         return Ok(());
     };
+    let pins = pin::Manager::new()?;
+    pins.install_backend()?;
+    let startup = settings::load()?;
+    #[cfg(windows)]
+    let _instance_lock = if startup.1.admin && !is_admin() {
+        drop(_instance_lock);
+        if request_admin()? {
+            return Ok(());
+        }
+        let Some(lock) = single_instance()? else {
+            return Ok(());
+        };
+        lock
+    } else {
+        _instance_lock
+    };
 
     // 注册 Windows 系统通知的应用标识
     #[cfg(target_os = "windows")]
@@ -61,13 +78,10 @@ fn main() -> Result<()> {
         debug_log!("通知注册失败：{_e}");
     }
 
-    let pins = pin::Manager::new()?;
-    pins.install_backend()?;
-
     let tray = AppTray::new()?;
     pins.bind_callbacks(&tray);
     let capture = settings::themed(Capture::new()?);
-    settings::init(&tray, &capture, pins.clone())?;
+    settings::init(&tray, &capture, pins.clone(), startup)?;
 
     // 等待托盘菜单关闭后再截图。
     let weak = tray.as_weak();
@@ -103,6 +117,37 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn is_admin() -> bool {
+    unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() != 0 }
+}
+
+#[cfg(windows)]
+fn request_admin() -> Result<bool> {
+    use std::ptr::{null, null_mut};
+    use windows_sys::{
+        Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
+        core::w,
+    };
+
+    let exe = utils::wide_path(&std::env::current_exe()?);
+    let args = update::updated_pid()
+        .map(|pid| format!("--updated {pid}"))
+        .unwrap_or_default();
+    let args: Vec<_> = args.encode_utf16().chain([0]).collect();
+    Ok(unsafe {
+        ShellExecuteW(
+            null_mut(),
+            w!("runas"),
+            exe.as_ptr(),
+            args.as_ptr(),
+            null(),
+            SW_SHOWNORMAL,
+        )
+    } as isize
+        > 32)
 }
 
 #[cfg(target_os = "windows")]

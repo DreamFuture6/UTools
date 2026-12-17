@@ -45,6 +45,21 @@ export component ActionButton inherits Rectangle {
     touch := ClickArea { }
 }
 
+export component DownloadProgress inherits Rectangle {
+    in property <int> percent;
+    width: 110px;
+    height: 6px;
+    border-radius: 3px;
+    background: Theme.divider;
+
+    Rectangle {
+        x: 0px;
+        width: parent.width * root.percent / 100;
+        border-radius: parent.border-radius;
+        background: Theme.accent;
+    }
+}
+
 export component SettingRow inherits Rectangle {
     in property <string> title;
     in property <string> hint;
