@@ -46,7 +46,9 @@ export component DropZone inherits Window {
     property <length> inset: (root.width - root.columns * root.cell) / 2;
     in property <[ZoneItem]> items;
     in property <int> count;
-    in property <int> vacancy: -1;
+    property <length> tile: root.cell - 24px;
+    property <length> tile-radius: root.tile * 0.2;
+    property <length> tile-top: 3px;
     in-out property <int> external: -1;
     in-out property <int> outgoing: -1;
     in-out property <int> drag-index: -1;
@@ -60,7 +62,7 @@ export component DropZone inherits Window {
     property <bool> deleting: root.moving && root.drag-y >= root.height - 45px &&
         root.drag-y <= root.height - 9px && root.drag-x >= 12px && root.drag-x <= root.width - 12px;
     property <float> column: (root.drag-x - root.inset) / root.cell;
-    property <float> fraction: root.column - floor(root.column);
+    property <float> fraction: 0.5 + (root.column - floor(root.column) - 0.5) * root.cell / root.tile;
     property <int> side: !root.moving || root.target < 0 || root.items[root.target].icon == 0 ? 0 :
         root.fraction < 0.22 ? -1 : root.fraction > 0.78 ? 1 : 0;
     in-out property <int> current: -1;
@@ -82,7 +84,14 @@ export component DropZone inherits Window {
     pure function slot(x: length, y: length) -> int {
         let col = floor((x - root.inset) / root.cell);
         let row = floor((y - 40px) / root.cell);
-        return col >= 0 && col < root.columns && row >= 0 && row < root.rows ? row * root.columns + col : -1;
+        if col < 0 || col >= root.columns || row < 0 || row >= root.rows { return -1; }
+        // 只命中图标方块的圆角矩形，排除留白和下方的说明文字。
+        let radius = root.tile-radius;
+        let dx = abs(x - root.inset - (col + 0.5) * root.cell);
+        let dy = abs(y - 40px - row * root.cell - root.tile-top - root.tile / 2);
+        let u = max(0px, dx - root.tile / 2 + radius) / radius;
+        let v = max(0px, dy - root.tile / 2 + radius) / radius;
+        return u * u + v * v <= 1 ? row * root.columns + col : -1;
     }
 
     function drag(index: int, x: length, y: length) {
@@ -104,8 +113,8 @@ export component DropZone inherits Window {
             return root.deleting ? root.outgoing : root.target;
         }
         let i = root.slot(x, y);
-        root.external = root.current >= 0 ? -1 :
-            i >= 0 && (root.items[i].icon == 0 || (files && root.items[i].icon >= 2)) ? i : root.vacancy;
+        root.external = root.current < 0 && i >= 0 &&
+            (root.items[i].icon == 0 || (files && root.items[i].icon >= 2)) ? i : -1;
         return root.external;
     }
 
@@ -176,10 +185,10 @@ export component DropZone inherits Window {
                     text: @markdown("\{root.preview(i)}");
                 }
                 Rectangle {
-                    y: 3px;
-                    width: root.cell - 24px;
+                    y: root.tile-top;
+                    width: root.tile;
                     height: self.width;
-                    border-radius: self.width * 0.2;
+                    border-radius: root.tile-radius;
                     background: parent.active ? Theme.button-checked : item.icon == 0 ?
                         Theme.foreground.mix(Theme.background, 4%) : Theme.surface;
                     border-color: parent.active ? Theme.accent : Theme.divider;
@@ -272,8 +281,10 @@ export component DropZone inherits Window {
                         }
                     }
                     if parent.source >= 0 && (e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel) {
-                        if e.kind == PointerEventKind.up { root.finish-drag(); }
-                        else { root.drag-index = -1; }
+                        if e.kind == PointerEventKind.up && root.moving {
+                            root.drag(parent.source, self.mouse-x, self.mouse-y + self.y);
+                            root.finish-drag();
+                        } else { root.drag-index = -1; }
                         parent.source = -1;
                     }
                 }

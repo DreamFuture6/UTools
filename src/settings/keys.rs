@@ -202,6 +202,14 @@ impl Bindings {
         let held = std::mem::replace(held, down);
         (down && !held).then_some(*i)
     }
+
+    #[cfg(windows)]
+    pub fn index(&self, id: u32) -> Option<usize> {
+        self.registered
+            .iter()
+            .find(|(key, _, _)| key.id() == id)
+            .map(|(_, i, _)| *i)
+    }
 }
 
 #[derive(Default)]

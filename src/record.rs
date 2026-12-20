@@ -8,59 +8,35 @@ use crate::utils::{
     win32_handle,
 };
 use crate::{Capture, RecordOverlay, RecordToolbar, Result, ToolMenu};
-use slint::winit_030::{EventResult, WinitWindowAccessor, winit};
+use slint::winit_030::WinitWindowAccessor;
 use slint::{ComponentHandle, LogicalSize, PhysicalPosition, Timer, TimerMode};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     path::Path,
     rc::{Rc, Weak},
     sync::{
         Arc,
-        atomic::{AtomicU8, AtomicU64, Ordering},
+        atomic::{
+            AtomicU8, AtomicU64,
+            Ordering::{Relaxed, SeqCst},
+        },
     },
     thread::{self, JoinHandle},
     time::Duration,
 };
 use windows::Win32::UI::WindowsAndMessaging::{SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE};
 
+mod audio;
+
 enum Reply {
     Recorded(std::result::Result<Option<f64>, String>),
     Exported(std::result::Result<(), String>),
 }
 
-struct Session {
-    spec: Spec,
-    scale: f32,
-
-    // 后台任务持有 Arc，防止任务运行时临时目录被删除
-    cache: Arc<tempfile::TempDir>,
-
-    control: Arc<AtomicU8>,
-    elapsed_ms: Arc<AtomicU64>,
-
-    job: Option<JoinHandle<Reply>>,
-    discard: bool,
-}
-
-impl Session {
-    fn spawn(
-        &mut self,
-        name: &str,
-        task: impl FnOnce(&Path) -> Reply + Send + 'static,
-    ) -> Result<()> {
-        let cache = self.cache.clone();
-        self.job = Some(
-            thread::Builder::new()
-                .name(name.into())
-                .spawn(move || task(&cache.path().join("record.mp4")))?,
-        );
-        Ok(())
-    }
-}
-
 #[derive(Default)]
 pub struct Recorder {
     active: RefCell<Option<Rc<Manager>>>,
+    audio: RefCell<Option<Rc<audio::Manager>>>,
 }
 
 impl Recorder {
@@ -73,9 +49,9 @@ impl Recorder {
             return Err("录屏窗口已打开".into());
         }
 
-        let manager = Manager::new(Rc::downgrade(self))?;
+        let manager = Manager::new(Rc::downgrade(self), capture, screen)?;
         self.active.replace(Some(manager.clone()));
-        if let Err(e) = manager.start(capture, screen).await {
+        if let Err(e) = manager.start(capture).await {
             manager.close();
             let _ = capture.show();
             return Err(e);
@@ -86,14 +62,22 @@ impl Recorder {
 
 struct Manager {
     owner: Weak<Recorder>,
+    // 先关闭播放器，再销毁其父窗口和临时文件。
+    player: RefCell<Option<Player>>,
     overlay: RecordOverlay,
     bar: RecordToolbar,
     menu: ToolMenu,
-
-    session: RefCell<Option<Session>>,
-    player: RefCell<Option<Player>>,
-
     timer: Timer,
+
+    origin: PhysicalPosition,
+    screen: (u32, u32),
+    crop: [u32; 4],
+    scale: f32,
+    cache: tempfile::TempDir,
+    control: Arc<AtomicU8>,
+    elapsed_ms: Arc<AtomicU64>,
+    job: RefCell<Option<JoinHandle<Reply>>>,
+    discard: Cell<bool>,
 
     // 最后释放，确保录制和导出线程、播放器都已退出。
     _platform: record_native::MfPlatform,
@@ -103,18 +87,34 @@ struct Manager {
  * 管理器
  * ================================= */
 impl Manager {
-    fn new(owner: Weak<Recorder>) -> Result<Rc<Self>> {
+    fn new(owner: Weak<Recorder>, capture: &Capture, screen: (u32, u32)) -> Result<Rc<Self>> {
+        let mut crop = capture_bounds(capture, screen);
+        // NV12/H.264 通常要求宽、高均为偶数。
+        crop[2] -= (crop[2] - crop[0]) % 2;
+        crop[3] -= (crop[3] - crop[1]) % 2;
+        if crop[2] - crop[0] < 64 || crop[3] - crop[1] < 64 {
+            return Err("录屏区域宽、高至少为 64px".into());
+        }
+
         let m = Rc::new(Self {
             owner,
             overlay: crate::settings::themed(RecordOverlay::new()?),
             bar: crate::settings::themed(RecordToolbar::new()?),
-            menu: crate::settings::themed(ToolMenu::new()?),
+            menu: crate::settings::tool_menu()?,
 
-            session: RefCell::new(None),
-            player: RefCell::new(None),
-
+            player: RefCell::default(),
             timer: Timer::default(),
-
+            origin: capture.window().position(),
+            screen,
+            crop,
+            scale: capture.window().scale_factor(),
+            cache: tempfile::Builder::new()
+                .prefix("utools-record-")
+                .tempdir()?,
+            control: Arc::new(AtomicU8::new(RUNNING)),
+            elapsed_ms: Arc::default(),
+            job: RefCell::default(),
+            discard: Cell::new(false),
             _platform: record_native::MfPlatform::new()?,
         });
 
@@ -149,16 +149,6 @@ impl Manager {
                     _ => {}
                 }
             }
-        });
-
-        let weak = Rc::downgrade(&m);
-        m.menu.window().on_winit_window_event(move |_, event| {
-            if matches!(event, winit::event::WindowEvent::Focused(false))
-                && let Some(m) = weak.upgrade()
-            {
-                let _ = m.menu.hide();
-            }
-            EventResult::Propagate
         });
 
         let weak = Rc::downgrade(&m);
@@ -218,57 +208,20 @@ impl Manager {
     }
 
     // 初始化录屏选区
-    async fn start(self: &Rc<Self>, capture: &Capture, screen: (u32, u32)) -> Result<()> {
-        let mut crop = capture_bounds(capture, screen);
+    async fn start(self: &Rc<Self>, capture: &Capture) -> Result<()> {
+        let [left, top, right, bottom] = self.crop;
+        self.overlay.set_region_x(left as f32 / self.scale);
+        self.overlay.set_region_y(top as f32 / self.scale);
+        self.overlay
+            .set_region_width((right - left) as f32 / self.scale);
+        self.overlay
+            .set_region_height((bottom - top) as f32 / self.scale);
 
-        // NV12/H.264 通常要求宽、高均为偶数
-        crop[2] -= (crop[2] - crop[0]) % 2;
-        crop[3] -= (crop[3] - crop[1]) % 2;
-
-        let origin = capture.window().position();
         let size = capture.window().size();
-        let scale = capture.window().scale_factor();
-
-        let spec = Spec {
-            origin: (origin.x, origin.y),
-            screen,
-            crop,
-            fps: self.bar.get_fps() as u32,
-            system_audio: false,
-            microphone: false,
-        };
-
-        if spec.width() < 64 || spec.height() < 64 {
-            return Err("录屏区域宽、高至少为 64px".into());
-        }
-
-        self.overlay.set_region_x(crop[0] as f32 / scale);
-        self.overlay.set_region_y(crop[1] as f32 / scale);
-        self.overlay.set_region_width(spec.width() as f32 / scale);
-        self.overlay.set_region_height(spec.height() as f32 / scale);
-
-        let cache = Arc::new(
-            tempfile::Builder::new()
-                .prefix("utools-record-")
-                .tempdir()?,
-        );
-
-        *self.session.borrow_mut() = Some(Session {
-            spec,
-            scale,
-            cache,
-
-            control: Arc::new(AtomicU8::new(RUNNING)),
-            elapsed_ms: Arc::new(AtomicU64::new(0)),
-
-            job: None,
-            discard: false,
-        });
-
         capture.hide()?;
         // 事件循环中按需创建的窗口要等原生句柄就绪后再定位、设置穿透。
         prepare_tool_window(self.overlay.window().winit_window().await?.as_ref());
-        self.overlay.window().set_position(origin);
+        self.overlay.window().set_position(self.origin);
         self.overlay.window().set_size(size);
         prepare_tool_window(self.bar.window().winit_window().await?.as_ref());
         prepare_tool_window(self.menu.window().winit_window().await?.as_ref());
@@ -297,23 +250,21 @@ impl Manager {
 
     // 初次进入和重新录制都停留在准备状态，保留选区、帧率和音频选项。
     fn prepare(&self) -> Result<()> {
-        let state = self.session.borrow();
-        let s = state.as_ref().ok_or("录屏会话已经关闭")?;
-
-        s.elapsed_ms.store(0, Ordering::Relaxed);
+        self.elapsed_ms.store(0, Relaxed);
         self.bar.set_elapsed("00:00".into());
         self.set_phase(0);
-        self.place_bar(s.spec, s.scale)
+        self.place_bar()
     }
 
     // 单行录制栏与双行预览栏按同一选区定位。
-    fn place_bar(&self, spec: Spec, scale: f32) -> Result<()> {
+    fn place_bar(&self) -> Result<()> {
         const BORDER: f32 = 3.;
         const GAP: f32 = 8.;
 
-        let sw = spec.screen.0 as f32 / scale;
-        let sh = spec.screen.1 as f32 / scale;
-        let [_, top, right, bottom] = spec.crop.map(|v| v as f32 / scale);
+        let scale = self.scale;
+        let sw = self.screen.0 as f32 / scale;
+        let sh = self.screen.1 as f32 / scale;
+        let [_, top, right, bottom] = self.crop.map(|v| v as f32 / scale);
         let width = self.bar.get_content_width();
         let height = self.bar.get_content_height();
 
@@ -332,36 +283,40 @@ impl Manager {
         };
 
         self.bar.window().set_size(LogicalSize::new(width, height));
-        self.bar.window().set_position(screen_position(
-            PhysicalPosition::new(spec.origin.0, spec.origin.1),
-            scale,
-            x,
-            y,
-        ));
+        self.bar
+            .window()
+            .set_position(screen_position(self.origin, scale, x, y));
 
         Ok(())
     }
 
     fn open_menu(&self, x: f32) -> Result<()> {
-        let state = self.session.borrow();
-        let s = state.as_ref().ok_or("录屏会话已经关闭")?;
+        let scale = self.scale;
         let bar = self.bar.window().position();
-        let gap = (4. * s.scale).round() as i32;
-        let height = (self.menu.get_content_height() * s.scale).round() as i32;
+        let gap = (4. * scale).round() as i32;
+        let height = (self.menu.get_content_height() * scale).round() as i32;
         let below = bar.y + self.bar.window().size().height as i32 + gap;
-        let y = if below + height <= s.spec.origin.1 + s.spec.screen.1 as i32 {
+        let y = if below + height <= self.origin.y + self.screen.1 as i32 {
             below
         } else {
             bar.y - gap - height
         };
 
-        self.menu.window().set_position(PhysicalPosition::new(
-            bar.x + (x * s.scale).round() as i32,
-            y,
-        ));
+        self.menu
+            .window()
+            .set_position(PhysicalPosition::new(bar.x + (x * scale).round() as i32, y));
         self.menu.show()?;
         configure_window(self.menu.window(), false)?;
         focus_window(self.menu.window());
+        Ok(())
+    }
+
+    fn spawn(&self, name: &str, task: impl FnOnce(&Path) -> Reply + Send + 'static) -> Result<()> {
+        let path = self.cache.path().join("record.mp4");
+        let job = thread::Builder::new()
+            .name(name.into())
+            .spawn(move || task(&path))?;
+        self.job.replace(Some(job));
         Ok(())
     }
 
@@ -372,8 +327,7 @@ impl Manager {
         }
 
         let _ = self.menu.hide();
-        let phase = self.bar.get_phase();
-        match (action, phase) {
+        let next = match (action, self.bar.get_phase()) {
             (2, 0 | 2 | 4) => {
                 self.cancel();
                 return Ok(());
@@ -385,25 +339,19 @@ impl Manager {
                 self.bar.set_playing(false);
                 return self.prepare();
             }
-            _ => {}
-        }
-
-        let mut state = self.session.borrow_mut();
-        let Some(s) = state.as_mut() else {
-            return Ok(());
-        };
-
-        let next = match (action, phase) {
             (0, 0) => {
-                s.control.store(RUNNING, Ordering::Relaxed);
-                s.spec.fps = self.bar.get_fps() as u32;
-                s.spec.system_audio = self.bar.get_system_audio();
-                s.spec.microphone = self.bar.get_microphone();
-
-                let spec = s.spec;
-                let control = s.control.clone();
-                let elapsed = s.elapsed_ms.clone();
-                s.spawn("utools-record", move |path| {
+                let spec = Spec {
+                    origin: (self.origin.x, self.origin.y),
+                    screen: self.screen,
+                    crop: self.crop,
+                    fps: self.bar.get_fps() as u32,
+                    system_audio: self.bar.get_system_audio(),
+                    microphone: self.bar.get_microphone(),
+                };
+                self.control.store(RUNNING, Relaxed);
+                let control = self.control.clone();
+                let elapsed = self.elapsed_ms.clone();
+                self.spawn("utools-record", move |path| {
                     Reply::Recorded(
                         record_native::record(spec, path, &control, &elapsed)
                             .map_err(|e| e.to_string()),
@@ -412,17 +360,17 @@ impl Manager {
                 1
             }
             (0, 1) => {
-                s.control.store(PAUSED, Ordering::Relaxed);
+                self.control.store(PAUSED, Relaxed);
                 2
             }
             (0, 2) => {
-                s.control.store(RUNNING, Ordering::Relaxed);
+                self.control.store(RUNNING, Relaxed);
                 1
             }
             // 暂停时重录也需等待后台释放文件，避免新旧录制同时写入。
             (1, 1 | 2) | (3, 2) => {
-                let mode = if action == 3 { CANCELLED } else { STOPPED };
-                s.control.store(mode, Ordering::Relaxed);
+                self.control
+                    .store(if action == 3 { CANCELLED } else { STOPPED }, Relaxed);
                 3
             }
             _ => return Ok(()),
@@ -433,21 +381,13 @@ impl Manager {
 
     // 刷新计时器及后台任务状态
     fn poll(&self) {
-        let (seconds, job, discard) = {
-            let mut state = self.session.borrow_mut();
-            let Some(s) = state.as_mut() else {
-                return;
-            };
-            let seconds = s.elapsed_ms.load(Ordering::Relaxed) / 1000;
-            (seconds, s.job.take_if(|job| job.is_finished()), s.discard)
-        };
-
         if self.bar.get_phase() != 4 {
+            let seconds = self.elapsed_ms.load(Relaxed) / 1000;
             self.bar
                 .set_elapsed(format!("{:02}:{:02}", seconds / 60, seconds % 60).into());
         }
 
-        let Some(job) = job else {
+        let Some(job) = self.job.borrow_mut().take_if(|job| job.is_finished()) else {
             return self.update_player();
         };
         let Ok(reply) = job.join() else {
@@ -455,7 +395,7 @@ impl Manager {
             notify("后台媒体任务异常", "视频任务线程异常退出");
             return;
         };
-        if discard {
+        if self.discard.get() {
             return self.close();
         }
 
@@ -486,9 +426,7 @@ impl Manager {
 
     // 在原选区内播放，保留选框和工具栏窗口。
     fn open_preview(&self, duration: f64) -> Result<()> {
-        let state = self.session.borrow();
-        let s = state.as_ref().ok_or("录屏会话已经关闭")?;
-        let path = s.cache.path().join("record.mp4");
+        let path = self.cache.path().join("record.mp4");
 
         self.bar.set_duration_seconds(duration as f32);
         self.bar.set_trim_start(0.);
@@ -496,12 +434,12 @@ impl Manager {
         self.bar.set_position_seconds(0.);
         self.bar.set_speed(10);
         self.set_phase(4);
-        self.place_bar(s.spec, s.scale)?;
+        self.place_bar()?;
 
         let player = self
             .overlay
             .window()
-            .with_winit_window(|window| Player::new(win32_handle(window)?, &path, s.spec.crop))
+            .with_winit_window(|window| Player::new(win32_handle(window)?, &path, self.crop))
             .ok_or("录屏选区窗口尚未就绪")??;
 
         *self.player.borrow_mut() = Some(player);
@@ -597,35 +535,14 @@ impl Manager {
 
         let quality = self.bar.get_quality();
         let speed = self.bar.get_speed() as u32;
-        let stamp = local_timestamp();
-
         self.bar.set_busy(true);
-        let selected = self
-            .bar
-            .window()
-            .with_winit_window(|w| rfd::FileDialog::new().set_parent(w))
-            .unwrap_or_default()
-            .set_title("保存录屏")
-            .add_filter("MP4 视频", &["mp4"])
-            .set_file_name(format!("record_{stamp}.mp4"))
-            .save_file();
-
-        let Some(mut destination) = selected else {
+        let Some(destination) = save_dialog(self.bar.window(), "保存录屏", "MP4 视频", "mp4")?
+        else {
             self.bar.set_busy(false);
             return Ok(());
         };
 
-        match destination.extension() {
-            None => {
-                destination.set_extension("mp4");
-            }
-            Some(ext) if ext.eq_ignore_ascii_case("mp4") => {}
-            _ => return Err("请使用 .mp4 扩展名".into()),
-        }
-
-        let mut state = self.session.borrow_mut();
-        let s = state.as_mut().ok_or("录屏会话已经关闭")?;
-        s.spawn("utools-video-export", move |source| {
+        self.spawn("utools-video-export", move |source| {
             Reply::Exported(
                 record_native::export_video(source, &destination, start, end, quality, speed)
                     .map_err(|e| e.to_string()),
@@ -639,36 +556,18 @@ impl Manager {
             return;
         }
 
-        if let Some(s) = self.session.borrow_mut().as_mut()
-            && s.job.is_some()
-        {
-            s.discard = true;
-            s.control.store(CANCELLED, Ordering::Relaxed);
-        } else {
+        if self.job.borrow().is_none() {
             return self.close();
         }
+        self.discard.set(true);
+        self.control.store(CANCELLED, Relaxed);
         let _ = self.overlay.hide();
         let _ = self.bar.hide();
     }
 
-    fn shutdown(&self) {
-        self.timer.stop();
-        let mut session = self.session.take();
-        if let Some(s) = session.as_mut() {
-            s.control.store(CANCELLED, Ordering::SeqCst);
-            if let Some(job) = s.job.take()
-                && job.join().is_err()
-            {
-                debug_log!("[REC] Worker shutdown failed");
-            }
-        }
-        // 播放器关闭文件后才能删除临时目录。
-        self.player.take();
-        drop(session);
-    }
-
     fn close(&self) {
-        self.shutdown();
+        self.timer.stop();
+        self.player.take();
         let _ = self.menu.hide();
         let _ = self.bar.hide();
         let _ = self.overlay.hide();
@@ -681,8 +580,35 @@ impl Manager {
 }
 
 /* =================================
- * 设置窗口穿透及录屏排除
+ * 录制保存对话框与窗口设置
  * ================================= */
+
+fn save_dialog(
+    window: &slint::Window,
+    title: &str,
+    filter: &str,
+    extension: &str,
+) -> Result<Option<std::path::PathBuf>> {
+    let Some(mut path) = window
+        .with_winit_window(|w| rfd::FileDialog::new().set_parent(w))
+        .unwrap_or_default()
+        .set_title(title)
+        .add_filter(filter, &[extension])
+        .set_file_name(format!("record_{}.{extension}", local_timestamp()))
+        .save_file()
+    else {
+        return Ok(None);
+    };
+
+    if let Some(ext) = path.extension() {
+        if !ext.eq_ignore_ascii_case(extension) {
+            return Err(format!("请使用 .{extension} 扩展名").into());
+        }
+    } else {
+        path.set_extension(extension);
+    }
+    Ok(Some(path))
+}
 
 fn configure_window(window: &slint::Window, through: bool) -> Result<()> {
     window
@@ -706,6 +632,12 @@ fn configure_window(window: &slint::Window, through: bool) -> Result<()> {
 
 impl Drop for Manager {
     fn drop(&mut self) {
-        self.shutdown();
+        // 线程退出后才能释放临时目录和 Media Foundation。
+        if let Some(job) = self.job.take() {
+            self.control.store(CANCELLED, SeqCst);
+            if job.join().is_err() {
+                debug_log!("[REC] Worker shutdown failed");
+            }
+        }
     }
 }

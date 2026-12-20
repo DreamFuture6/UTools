@@ -109,7 +109,7 @@ fn background<T: Send + 'static>(
                 Ok(data) => done(data),
                 Err(e) if manual => {
                     progress(-1);
-                    prompt(None, "更新失败", &e, "", true, || {});
+                    prompt(None::<&Settings>, "更新失败", &e, "", true, || {});
                 }
                 _ => {}
             }
@@ -186,7 +186,7 @@ fn report(manual: bool, tag: String) {
     }
 }
 
-pub fn updated_pid() -> Option<u32> {
+fn updated_pid() -> Option<u32> {
     let mut args = std::env::args_os().skip(1);
     (args.next()? == "--updated").then_some(())?;
     args.next()?.to_str()?.parse().ok()

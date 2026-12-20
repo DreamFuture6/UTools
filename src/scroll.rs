@@ -9,7 +9,7 @@ use crate::utils::{
 };
 use crate::{Capture, Result, ScrollOverlay, ScrollToolbar, ToolMenu};
 
-use slint::winit_030::{EventResult, WinitWindowAccessor, winit};
+use slint::winit_030::WinitWindowAccessor;
 use slint::{ComponentHandle, Image, PhysicalPosition, Timer, TimerMode};
 
 use std::{
@@ -46,6 +46,7 @@ struct View {
 enum Reply {
     View(View),
     Export(i32, RgbaImage),
+    Limit,
     Error,
 }
 
@@ -84,7 +85,7 @@ impl Manager {
         let m = Rc::new(Self {
             overlay: crate::settings::themed(ScrollOverlay::new()?),
             bar: crate::settings::themed(ScrollToolbar::new()?),
-            menu: crate::settings::themed(ToolMenu::new()?),
+            menu: crate::settings::tool_menu()?,
             pins,
             clipboard,
             session: RefCell::new(None),
@@ -111,17 +112,6 @@ impl Manager {
                 let _ = m.menu.hide();
                 m.send(Command::Axis(index == 1));
             }
-        });
-
-        let weak = Rc::downgrade(&m);
-        m.menu.window().on_winit_window_event(move |_, event| {
-            if matches!(event, winit::event::WindowEvent::Focused(false))
-                && let Some(m) = weak.upgrade()
-            {
-                let _ = m.menu.hide();
-            }
-
-            EventResult::Propagate
         });
 
         for window in [m.overlay.window(), m.bar.window()] {
@@ -156,6 +146,8 @@ impl Manager {
         if x1.saturating_sub(x0) < 64 || y1.saturating_sub(y0) < 64 {
             return Err("长截图选区的宽、高都至少需要 64 个像素".into());
         }
+        let limit = (capture.get_scroll_limit() as u32 + 1) * 16_384;
+        stitch::check_size(x1 - x0, y1 - y0, limit)?;
 
         let scale = capture.window().scale_factor();
         let size = capture.window().size();
@@ -228,7 +220,7 @@ impl Manager {
             std::thread::Builder::new()
                 .name("scroll-capture".into())
                 .spawn(move || {
-                    worker(id, screen, crop, first, level, commands, replies);
+                    worker(id, screen, crop, first, (level, limit), commands, replies);
                 })?;
 
             Ok(())
@@ -387,6 +379,7 @@ impl Manager {
 
             match reply {
                 Some(Reply::View(v)) => self.update(v),
+                Some(Reply::Limit) => crate::utils::notify("长截图已暂停", stitch::LIMIT_REACHED),
 
                 Some(Reply::Error) => {
                     self.bar.set_busy(false);
@@ -478,10 +471,9 @@ impl Manager {
                 // 隐藏长截图遮罩、工具栏及预览窗口
                 self.hide_windows();
 
-                let saved = save_image_dialog(&image);
-                if !matches!(saved, Ok(true)) {
+                if let Err(e) = save_image_dialog(&image) {
                     self.show_windows()?;
-                    return saved.map(|_| ());
+                    return Err(e);
                 }
             }
 
@@ -506,7 +498,6 @@ impl Manager {
             _ => return Ok(()),
         }
 
-        // 输出成功后才释放整个长截图会话
         self.close();
 
         Ok(())
@@ -629,7 +620,7 @@ fn worker(
     screen: (u32, u32),
     crop: [u32; 4],
     first: RgbaImage,
-    level: u8,
+    (level, limit): (u8, u32),
     commands: Receiver<Command>,
     replies: SyncSender<Reply>,
 ) {
@@ -641,7 +632,7 @@ fn worker(
     };
     let (Ok(source), Ok(first)) = (
         Source::new(id, screen, crop),
-        Stitcher::new(first, false, samples),
+        Stitcher::new(first, false, samples, limit),
     ) else {
         let _ = replies.send(Reply::Error);
         return;
@@ -695,9 +686,17 @@ fn worker(
         if sample_now {
             matched = source.capture().is_ok_and(|frame| {
                 if let Some(e) = &mut engine {
-                    e.push(frame).is_ok()
+                    match e.push(frame) {
+                        Ok(()) => true,
+                        Err(stitch::LIMIT_REACHED) => {
+                            running = false;
+                            let _ = replies.send(Reply::Limit);
+                            false
+                        }
+                        Err(_) => false,
+                    }
                 } else {
-                    engine = Stitcher::new(frame, horizontal, samples).ok();
+                    engine = Stitcher::new(frame, horizontal, samples, limit).ok();
                     engine.is_some()
                 }
             });
@@ -709,6 +708,8 @@ fn worker(
         {
             e.crop(before);
         }
+        // 已暂停（包括本帧触及上限）时可导出上一次成功拼接的图像。
+        let can_export = !running || matched;
         if let Ok(Command::Export(_)) = command {
             running = false;
         }
@@ -723,7 +724,7 @@ fn worker(
         if let Ok(Command::Export(action)) = command {
             // 末帧失败时拒绝本次导出，暂停后重试可输出已拼接部分。
             let reply = match &engine {
-                Some(e) if !sample_now || matched => Reply::Export(action, e.image()),
+                Some(e) if can_export => Reply::Export(action, e.image()),
                 _ => Reply::Error,
             };
             if replies.send(reply).is_err() {
@@ -889,6 +890,7 @@ mod stitch {
 
         last: RgbaImage,
         features: Features,
+        max_span: u32,
 
         horizontal: bool,
         position: u32,
@@ -898,14 +900,19 @@ mod stitch {
     }
 
     impl Stitcher {
-        pub fn new(first: RgbaImage, horizontal: bool, samples: u32) -> Result<Self, &'static str> {
+        pub fn new(
+            first: RgbaImage,
+            horizontal: bool,
+            samples: u32,
+            limit: u32,
+        ) -> Result<Self, &'static str> {
             let (cross, span) = dimensions(&first, horizontal);
 
             if cross < 32 || span < 64 {
                 return Err("选区太小，无法可靠匹配");
             }
 
-            check_size(first.width(), first.height())?;
+            let max_span = check_size(cross, span, limit)?;
 
             let features = Features::new(&first, horizontal, samples);
             let line_hashes = features.lines.iter().map(|line| line.hash).collect();
@@ -915,6 +922,7 @@ mod stitch {
                 line_hashes,
                 last: first,
                 features,
+                max_span,
                 horizontal,
                 position: 0,
                 last_shift: 0,
@@ -1058,14 +1066,9 @@ mod stitch {
             let back = (next + i64::from(span) - i64::from(self.length())).max(0) as u32;
 
             if front != 0 || back != 0 {
-                let new_length = self
-                    .length()
-                    .checked_add(front)
-                    .and_then(|n| n.checked_add(back))
-                    .ok_or("长截图尺寸超出限制")?;
-
-                let (w, h) = self.size_for(new_length);
-                check_size(w, h)?;
+                if self.length() + front + back > self.max_span {
+                    return Err(LIMIT_REACHED);
+                }
 
                 // 只提取超出已有长图的部分
                 if front != 0 {
@@ -1426,11 +1429,15 @@ mod stitch {
         }
     }
 
-    fn check_size(w: u32, h: u32) -> Result<(), &'static str> {
-        if w > 32_768 || h > 32_768 || u64::from(w) * u64::from(h) > 32 * 1024 * 1024 {
-            Err("已达到长截图大小限制，请先复制、保存或贴图")
+    pub(super) const LIMIT_REACHED: &str = "已达到长截图大小限制，请先复制、保存或贴图";
+
+    // 垂直于滚动方向的边长固定，将总像素限制折算为可拼接的最大长度。
+    pub(super) fn check_size(cross: u32, span: u32, limit: u32) -> Result<u32, &'static str> {
+        let max_span = limit.min(limit * 1024 / cross);
+        if cross > limit || span > max_span {
+            Err(LIMIT_REACHED)
         } else {
-            Ok(())
+            Ok(max_span)
         }
     }
 
@@ -1445,13 +1452,29 @@ mod stitch {
     }
 
     #[test]
+    fn scroll_size_limits() {
+        for limit in [16_384, 32_768, 49_152] {
+            assert_eq!(check_size(1024, limit, limit), Ok(limit));
+            assert_eq!(check_size(2048, limit / 2, limit), Ok(limit / 2));
+            assert_eq!(check_size(limit + 1, 1, limit), Err(LIMIT_REACHED));
+            assert_eq!(check_size(1, limit + 1, limit), Err(LIMIT_REACHED));
+            assert_eq!(check_size(limit, 1025, limit), Err(LIMIT_REACHED));
+        }
+    }
+
+    #[test]
     fn scroll_relocate_and_crop_on_both_axes() {
         let page = RgbaImage::from_fn(240, 240, |x, y| {
             xcap::image::Rgba([(x * y) as u8, (17 * x + 13 * y) as u8, y as u8, 255])
         });
         for horizontal in [false, true] {
             let frame = |start| section(&page, start, 96, horizontal);
-            let mut s = Stitcher::new(frame(48), horizontal, 32).unwrap();
+            let narrow = |start| section(&frame(start), 0, 96, !horizontal);
+            let mut capped = Stitcher::new(narrow(48), horizontal, 32, 120).unwrap();
+            assert_eq!(capped.push(narrow(96)), Err(LIMIT_REACHED));
+            assert_eq!(capped.image(), narrow(48));
+
+            let mut s = Stitcher::new(frame(48), horizontal, 32, 240).unwrap();
             // 从末尾跳回首帧时没有相邻重叠，必须依靠全局定位。
             for start in [96, 144, 48, 0] {
                 s.push(frame(start)).unwrap();

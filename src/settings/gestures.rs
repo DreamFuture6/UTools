@@ -88,11 +88,19 @@ fn trigger_index(kind: i32, i: i32) -> usize {
     ((kind - 2) * 4 + i) as usize
 }
 
+fn describe(commands: &Commands) -> SharedString {
+    if commands.is_empty() {
+        "未设置".into()
+    } else {
+        serde_json::to_string(commands).unwrap().into()
+    }
+}
+
 fn action_row(a: &Action) -> ActionRowData {
     ActionRowData {
         title: a.name.as_str().into(),
         enabled: a.enabled,
-        detail: serde_json::to_string(&a.commands).unwrap().into(),
+        detail: describe(&a.commands),
         ..Default::default()
     }
 }
@@ -118,44 +126,42 @@ pub(super) fn refresh(ui: &Settings, config: &super::Config) {
         g.set_actions(model((0..4).map(|i| {
             let n = trigger_index(kind, i);
             let trigger = &c.triggers[n];
-            let mut detail = String::new();
-            for (j, commands) in trigger.actions.iter().enumerate() {
-                if kind == 2 {
-                    detail.push_str(["上滚  ", "\n下滚  ", "\n中键  "][j]);
-                }
-                if commands.is_empty() {
-                    detail.push_str("未设置");
-                } else {
-                    detail.push_str(&serde_json::to_string(commands).unwrap());
-                }
-            }
-            ActionRowData {
+            let mut row = ActionRowData {
                 sign: n as i32,
                 title: mouse::POSITIONS[n].into(),
                 enabled: trigger.enabled,
-                detail: detail.into(),
                 ..Default::default()
+            };
+            if kind == 2 {
+                row.edge_actions = model(trigger.actions.iter().map(describe));
+            } else {
+                row.detail = describe(&trigger.actions[0]);
             }
+            row
         })));
         return;
     }
-    if kind != 0 || g.get_icons().row_count() == 0 {
+    if kind != 0 {
         return;
     }
-    g.set_prefs(GesturePrefs {
-        enabled: c.enabled,
-        arrow: c.arrow,
-        thickness: c.width,
-        font: c.font,
-        offset: c.offset,
-        timeout: c.timeout,
-        distance: c.distance,
-        sensitivity: c.sensitivity.into(),
-    });
-    match g.get_tab() {
+    let tab = g.get_tab();
+    if matches!(tab, 1 | 2 | 4) && g.get_icons().row_count() == 0 {
+        g.set_icons(icons());
+    }
+    match tab {
+        0 => g.set_prefs(GesturePrefs {
+            enabled: c.enabled,
+            arrow: c.arrow,
+            thickness: c.width,
+            font: c.font,
+            offset: c.offset,
+            timeout: c.timeout,
+            distance: c.distance,
+            sensitivity: c.sensitivity.into(),
+        }),
         1 | 2 => {
             let idx = group_index(&g, c);
-            if g.get_tab() == 2 {
+            if tab == 2 {
                 g.set_groups(model(
                     c.groups.iter().map(|group| group.name.as_str().into()),
                 ));
@@ -186,14 +192,6 @@ pub(super) fn refresh(ui: &Settings, config: &super::Config) {
     }
 }
 
-fn modify<T>(rows: &mut Vec<T>, i: i32, delta: i32) {
-    if delta == 0 {
-        rows.remove(i as usize);
-    } else {
-        rows.swap(i as usize, (i + delta) as usize);
-    }
-}
-
 fn list_mut(c: &mut super::Config, kind: i32, group: Option<usize>) -> &mut Vec<Action> {
     match (kind, group) {
         (1, _) => &mut c.hotkeys,
@@ -204,24 +202,12 @@ fn list_mut(c: &mut super::Config, kind: i32, group: Option<usize>) -> &mut Vec<
 
 impl Manager {
     #[cfg(windows)]
-    fn apply_gestures_inner(&self, c: &Config) -> Result<()> {
-        let mut listener = self.listener.borrow_mut();
-        if !c.enabled && !c.shake_enabled() && !c.triggers.iter().any(|t| t.enabled) {
-            listener.take();
-        } else if let Some(active) = listener.as_ref() {
-            active.update(c);
-        } else {
-            *listener = Some(mouse::native::Listener::start(c, self.tray.clone())?);
-        }
-        if let Some(capture) = self.capture.upgrade() {
-            mouse::native::set_color(capture.global::<crate::Theme>().get_region_border());
-        }
-        Ok(())
-    }
-
-    #[cfg(windows)]
     pub(super) fn apply_gestures(&self, c: &Config) {
-        if let Err(e) = self.apply_gestures_inner(c) {
+        use mouse::native::{Host, Listener};
+        let tray = self.tray.clone();
+        if let Err(e) = Listener::sync(&mut self.listener.borrow_mut(), c, move |event| {
+            let _ = tray.upgrade_in_event_loop(move |t| Host::App(t.as_weak()).handle(event));
+        }) {
             crate::utils::notify("启用鼠标监听失败", &e.to_string());
         }
     }
@@ -252,10 +238,6 @@ impl Manager {
         let m = self.clone();
         g.on_refresh(move || {
             if let Some(ui) = m.window.borrow().upgrade() {
-                let g = ui.global::<MouseSettings>();
-                if ui.get_action_kind() == 0 && g.get_icons().row_count() == 0 {
-                    g.set_icons(icons());
-                }
                 refresh(&ui, &m.config.borrow());
             }
         });
@@ -296,13 +278,9 @@ impl Manager {
             );
         });
         let m = self.clone();
-        g.on_toggle_action(move |i| {
-            m.update_action(i, None);
-        });
+        g.on_toggle_action(move |i| m.update_action(i, None));
         let m = self.clone();
-        g.on_modify_action(move |i, delta| {
-            m.update_action(i, Some(delta));
-        });
+        g.on_modify_action(move |i, delta| m.update_action(i, Some(delta)));
         let m = self.clone();
         g.on_edit_action(move |i| {
             if let Err(e) = m.edit_action(i) {
@@ -370,25 +348,19 @@ impl Manager {
             };
             let mut selected = index;
             let result = m.change_mouse(|c| {
-                let mut apps = Vec::<String>::new();
-                for app in d
-                    .get_programs()
-                    .lines()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    let app = app.rsplit(['\\', '/']).next().unwrap_or_default();
-                    if !app.is_empty() && !apps.iter().any(|s| mouse::matches_app(s, app)) {
-                        apps.push(app.into());
-                    }
-                }
                 if index < 0 {
                     selected = c.groups.len() as i32;
                     c.groups.push(Group::default());
                 }
                 let g = &mut c.groups[selected as usize];
                 g.name = d.get_group_name().trim().into();
-                g.apps = apps;
+                g.apps.clear();
+                for app in d.get_programs().lines() {
+                    let app = app.trim().rsplit(['\\', '/']).next().unwrap_or_default();
+                    if !app.is_empty() && !g.apps.iter().any(|s| mouse::matches_app(s, app)) {
+                        g.apps.push(app.into());
+                    }
+                }
                 Ok(())
             });
             if let Err(e) = result {
@@ -416,11 +388,15 @@ impl Manager {
         } else {
             let group = group_index(&ui.global::<MouseSettings>(), &c.mouse);
             let list = list_mut(&mut c, kind, group);
-            if let Some(delta) = delta {
-                modify(list, i, delta);
-            } else {
-                let a = &mut list[i as usize];
-                a.enabled = !a.enabled;
+            match delta {
+                Some(0) => {
+                    list.remove(i as usize);
+                }
+                Some(by) => list.swap(i as usize, (i + by) as usize),
+                None => {
+                    let a = &mut list[i as usize];
+                    a.enabled = !a.enabled;
+                }
             }
         }
         if let Err(e) = self.save(c, None) {
@@ -442,42 +418,34 @@ impl Manager {
             self.bind_trigger(&dialog, trigger_index(kind, index));
             return show_child(Some(&ui), dialog);
         }
-        let idx = group_index(&g, &self.config.borrow().mouse);
-        {
-            let config = self.config.borrow();
-            let list = if kind == 1 {
-                &config.hotkeys
-            } else {
-                config.mouse.list(idx)
-            };
-            let action = list.get(index as usize);
-            if kind == 1 {
-                self.bind_hotkey(&dialog);
-                if let Some(a) = action {
-                    dialog.set_hotkey(a.sign.as_str().into());
-                }
-            } else {
-                let icons = available_icons(&g.get_icons(), list, index);
-                if icons.row_count() == 0 {
-                    return Err("当前列表中的手势已全部使用".into());
-                }
-                if let Some(a) = action {
-                    dialog.set_choice(
-                        icons
-                            .iter()
-                            .position(|icon| icon.name.as_str() == a.sign)
-                            .unwrap_or_default() as i32,
-                    );
-                }
-                dialog.set_icons(icons);
+        let config = self.config.borrow();
+        let idx = group_index(&g, &config.mouse);
+        let list = if kind == 1 {
+            &config.hotkeys
+        } else {
+            config.mouse.list(idx)
+        };
+        let action = list.get(index as usize);
+        let sign = action.map(|a| a.sign.as_str());
+        if kind == 1 {
+            self.bind_hotkey(&dialog);
+            dialog.set_hotkey(sign.unwrap_or_default().into());
+        } else {
+            let icons = available_icons(&g.get_icons(), list, index);
+            if icons.row_count() == 0 {
+                return Err("当前列表中的手势已全部使用".into());
             }
-            if let Some(a) = action {
-                dialog.set_action_name(a.name.as_str().into());
-                set_steps(&dialog, &a.commands);
-            } else {
-                dialog.set_steps(model(std::iter::once(step(0))));
-            }
+            let choice = sign.and_then(|s| icons.iter().position(|icon| icon.name == s));
+            dialog.set_choice(choice.unwrap_or_default() as i32);
+            dialog.set_icons(icons);
         }
+        if let Some(a) = action {
+            dialog.set_action_name(a.name.as_str().into());
+            set_steps(&dialog, &a.commands);
+        } else {
+            dialog.set_steps(model(std::iter::once(step(0, &[]))));
+        }
+        drop(config);
         let m = self.clone();
         bind_save(&dialog, move |d| {
             let mut c = m.config.borrow().clone();
@@ -559,19 +527,37 @@ fn bind_save(d: &GestureDialog, save: impl Fn(&GestureDialog) -> Result<()> + 's
     });
 }
 
-fn step(op: i32) -> Instruction {
-    let (cmd, _, arg) = OPS[op as usize];
+fn step(op: i32, args: &[String]) -> Instruction {
+    let (cmd, _, default) = OPS[op as usize];
+    let arg = args.first().map_or(default, String::as_str);
     let choices = mouse::choices(cmd);
     Instruction {
         op,
         arg: arg.into(),
+        extra: args.get(1).map_or("", String::as_str).into(),
+        choice: choices.iter().position(|p| p.0 == arg).unwrap_or_default() as i32,
         options: if choices.is_empty() {
             ModelRc::default()
         } else {
             model(choices.iter().map(|p| p.1.into()))
         },
-        ..Default::default()
     }
+}
+
+#[test]
+fn editor_steps_keep_defaults_choices_and_launch_arguments() {
+    for (op, &(cmd, _, default)) in OPS.iter().enumerate() {
+        assert_eq!(step(op as i32, &[]).arg, default);
+        for (i, &(value, label)) in mouse::choices(cmd).iter().enumerate() {
+            let row = step(op as i32, &[value.into()]);
+            assert_eq!(row.choice, i as i32);
+            assert_eq!(row.options.row_data(i).unwrap(), label);
+        }
+    }
+    let execute = OPS.iter().position(|op| op.0 == "Execute").unwrap();
+    let row = step(execute as i32, &["app.exe".into(), "--test".into()]);
+    assert_eq!(row.arg, "app.exe");
+    assert_eq!(row.extra, "--test");
 }
 
 fn set_steps(d: &GestureDialog, commands: &Commands) {
@@ -585,23 +571,18 @@ fn set_steps(d: &GestureDialog, commands: &Commands) {
         return;
     }
     d.set_steps(model(commands.iter().map(|row| {
-        let mut s = step(OPS.iter().position(|op| op.0 == row[0]).unwrap() as i32);
-        s.arg = row[1].as_str().into();
-        s.choice = mouse::choices(&row[0])
-            .iter()
-            .position(|p| p.0 == row[1])
-            .unwrap_or_default() as i32;
-        s.extra = row.get(2).map_or("", String::as_str).into();
-        s
+        let op = OPS.iter().position(|op| op.0 == row[0]).unwrap();
+        step(op as i32, &row[1..])
     })));
 }
 
 fn commands(d: &GestureDialog) -> Result<Commands> {
     if d.get_raw_mode() {
-        if d.get_kind() == 2 && d.get_raw().split_whitespace().collect::<String>() == "[]" {
+        let raw = d.get_raw();
+        if d.get_kind() == 2 && raw.chars().filter(|c| !c.is_whitespace()).eq(['[', ']']) {
             return Ok(vec![]);
         }
-        return mouse::parse(&d.get_raw());
+        return mouse::parse(&raw);
     }
     let mut rows: Commands = d
         .get_steps()
@@ -654,24 +635,5 @@ fn bind_steps(d: &GestureDialog) {
             set_steps(&d, &rows);
         });
     });
-    let weak = d.as_weak();
-    d.on_change_op(move |i, op| {
-        if let Some(d) = weak.upgrade() {
-            d.get_steps().set_row_data(i as usize, step(op));
-            d.invoke_validate();
-        }
-    });
-    let weak = d.as_weak();
-    d.on_modify(move |i, move_by| {
-        if let Some(d) = weak.upgrade() {
-            let mut rows = d.get_steps().iter().collect::<Vec<_>>();
-            if i < 0 {
-                rows.push(step(0));
-            } else if rows.len() > 1 || d.get_kind() == 2 {
-                modify(&mut rows, i, move_by);
-            }
-            d.set_steps(model(rows.into_iter()));
-            d.invoke_validate();
-        }
-    });
+    d.on_new_step(|op| step(op, &[]));
 }

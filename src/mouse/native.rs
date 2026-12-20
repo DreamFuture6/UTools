@@ -3,7 +3,7 @@ use super::{
     Action, Config,
     recognizer::{self, Point},
 };
-use crate::{AppTray, Result, utils::notify};
+use crate::{AppTray, Result, settings::input, utils::notify};
 use std::{
     cell::RefCell,
     ptr::{null, null_mut},
@@ -24,13 +24,52 @@ use windows_sys::{
 #[path = "overlay.rs"]
 mod overlay;
 
-pub fn set_color(color: slint::Color) {
-    overlay::COLOR.store(
-        u32::from_le_bytes([color.red(), color.green(), color.blue(), 0]),
-        std::sync::atomic::Ordering::Relaxed,
-    );
+pub fn set_color(color: u32) {
+    overlay::COLOR.store(color, std::sync::atomic::Ordering::Relaxed);
 }
 
+pub enum Input {
+    Run(Target, super::Commands, usize),
+    Zone,
+}
+
+#[derive(Clone)]
+pub enum Host {
+    App(slint::Weak<AppTray>),
+    Helper(input::Output),
+}
+
+impl Host {
+    fn after(self, ms: u32, task: impl FnOnce(Self) + 'static) {
+        match &self {
+            Self::App(_) => {
+                slint::Timer::single_shot(Duration::from_millis(ms.into()), move || task(self))
+            }
+            Self::Helper(_) => input::after(ms, move || task(self)),
+        }
+    }
+
+    pub fn handle(&self, event: Input) {
+        match event {
+            Input::Zone => match self {
+                Self::App(w) => {
+                    if let Some(t) = w.upgrade() {
+                        t.invoke_show_zone();
+                    }
+                }
+                Self::Helper(out) => out.show_zone(),
+            },
+            Input::Run(target, commands, count) => {
+                for _ in 1..count {
+                    execute(self.clone(), target, commands.clone().into_iter());
+                }
+                execute(self.clone(), target, commands.into_iter());
+            }
+        }
+    }
+}
+
+type Dispatch = Arc<dyn Fn(Input) + Send + Sync>;
 type Shared = Arc<Mutex<Arc<Config>>>;
 pub struct Listener {
     config: Shared,
@@ -39,7 +78,23 @@ pub struct Listener {
 }
 
 impl Listener {
-    pub fn start(config: &Config, tray: slint::Weak<AppTray>) -> Result<Self> {
+    pub fn sync(
+        slot: &mut Option<Self>,
+        c: &Config,
+        dispatch: impl Fn(Input) + Send + Sync + 'static,
+    ) -> Result<()> {
+        if !c.enabled && !c.shake_enabled() && !c.triggers.iter().any(|t| t.enabled) {
+            slot.take();
+        } else if let Some(active) = slot {
+            active.update(c);
+        } else {
+            *slot = Some(Self::start(c, dispatch)?);
+        }
+        Ok(())
+    }
+
+    fn start(config: &Config, dispatch: impl Fn(Input) + Send + Sync + 'static) -> Result<Self> {
+        let dispatch: Dispatch = Arc::new(dispatch);
         let config = Arc::new(Mutex::new(Arc::new(config.clone())));
         let shared = config.clone();
         let (tx, rx) = mpsc::sync_channel(1);
@@ -56,7 +111,7 @@ impl Listener {
                 }
                 STATE.set(Some(State {
                     config: shared.lock().unwrap().clone(),
-                    tray: tray.clone(),
+                    dispatch: dispatch.clone(),
                     zones: Zones::default(),
                     stroke: None,
                     timer: 0,
@@ -84,9 +139,7 @@ impl Listener {
                             Event::End(action) => {
                                 overlay = None;
                                 if let Some((target, action)) = action {
-                                    let _ = tray.upgrade_in_event_loop(move |tray| {
-                                        execute(tray, target, action.commands.into_iter())
-                                    });
+                                    dispatch(Input::Run(target, action.commands, 1));
                                 }
                             }
                         }
@@ -106,7 +159,7 @@ impl Listener {
         })
     }
 
-    pub fn update(&self, c: &Config) {
+    fn update(&self, c: &Config) {
         let mut stored = self.config.lock().unwrap();
         if stored.as_ref() != c {
             *stored = Arc::new(c.clone());
@@ -137,16 +190,18 @@ fn program(hwnd: HWND) -> Option<String> {
         if handle.is_null() {
             return None;
         }
-        let mut buf = [0u16; 1024];
-        let mut n = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut n);
+        let path = process_path(handle);
         CloseHandle(handle);
-        if ok == 0 {
-            return None;
-        }
-        let path = String::from_utf16_lossy(&buf[..n as usize]);
-        Some(path.rsplit('\\').next()?.to_owned())
+        Some(path?.file_name()?.to_string_lossy().into_owned())
     }
+}
+
+pub fn process_path(handle: HANDLE) -> Option<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    let mut buf = [0u16; 1024];
+    let mut n = buf.len() as u32;
+    (unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut n) } != 0)
+        .then(|| std::ffi::OsString::from_wide(&buf[..n as usize]).into())
 }
 
 fn title(hwnd: HWND) -> String {
@@ -213,7 +268,7 @@ const MAX_LENGTH: f32 = 4096.;
 
 // 窗口指令作用于目标窗口，亮度指令始终使用触发时的屏幕。
 #[derive(Clone, Copy, Default)]
-struct Target {
+pub struct Target {
     window: isize,
     monitor: isize,
 }
@@ -449,7 +504,7 @@ impl Zones {
 
 struct State {
     config: Arc<Config>,
-    tray: slint::Weak<AppTray>,
+    dispatch: Dispatch,
     zones: Zones,
     stroke: Option<Stroke>,
     timer: usize,
@@ -530,13 +585,11 @@ impl State {
                 window: target as isize,
                 monitor,
             };
-            let commands = trigger.actions[dir].clone();
-            let _ = self.tray.upgrade_in_event_loop(move |tray| {
-                for _ in 1..count {
-                    execute(tray.clone_strong(), target, commands.clone().into_iter());
-                }
-                execute(tray, target, commands.into_iter());
-            });
+            (self.dispatch)(Input::Run(
+                target,
+                trigger.actions[dir].clone(),
+                count as usize,
+            ));
         }
         if msg == WM_MBUTTONDOWN {
             self.zones.middle = true;
@@ -563,9 +616,7 @@ impl State {
                         "SysListView32" | "DirectUIHWND" | "SHELLDLL_DefView"
                     )
                 {
-                    let _ = self
-                        .tray
-                        .upgrade_in_event_loop(|tray| tray.invoke_show_zone());
+                    (self.dispatch)(Input::Zone);
                 }
             }
             WM_MBUTTONUP => return std::mem::take(&mut self.zones.middle),
@@ -912,7 +963,7 @@ fn can_manage_window(hwnd: HWND) -> bool {
     }
 }
 
-pub fn hotkey(tray: AppTray, action: Action) {
+pub fn hotkey(host: Host, action: Action) {
     let hwnd = unsafe { GetForegroundWindow() };
     let mut pt = POINT::default();
     let monitor = unsafe {
@@ -923,7 +974,7 @@ pub fn hotkey(tray: AppTray, action: Action) {
         }
     };
     run_hotkey(
-        tray,
+        host,
         action,
         Target {
             window: hwnd as isize,
@@ -932,7 +983,7 @@ pub fn hotkey(tray: AppTray, action: Action) {
     );
 }
 
-fn run_hotkey(tray: AppTray, action: Action, target: Target) {
+fn run_hotkey(host: Host, action: Action, target: Target) {
     let hwnd = target.window as HWND;
     let screen = monitor_rect(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) });
     if screen.is_some_and(|screen| fullscreen(hwnd, screen)) {
@@ -949,23 +1000,18 @@ fn run_hotkey(tray: AppTray, action: Action, target: Target) {
             .iter()
             .any(|&k| unsafe { GetAsyncKeyState(k as i32) < 0 })
         {
-            let weak = tray.as_weak();
-            slint::Timer::single_shot(Duration::from_millis(20), move || {
-                if let Some(tray) = weak.upgrade()
-                    && unsafe { GetForegroundWindow() } as isize == target.window
-                {
-                    run_hotkey(tray, action, target);
+            host.after(20, move |host| {
+                if unsafe { GetForegroundWindow() } as isize == target.window {
+                    run_hotkey(host, action, target);
                 }
             });
             return;
         }
     }
-    execute(tray, target, action.commands.into_iter());
+    execute(host, target, action.commands.into_iter());
 }
 
-fn execute(tray: AppTray, target: Target, mut commands: std::vec::IntoIter<Vec<String>>) {
-    #[allow(unused_imports)]
-    use slint::ComponentHandle;
+fn execute(host: Host, target: Target, mut commands: std::vec::IntoIter<Vec<String>>) {
     let hwnd = target.window as HWND;
     if unsafe { !GetPropW(hwnd, w!("UTools.Pin")).is_null() } {
         return;
@@ -975,15 +1021,9 @@ fn execute(tray: AppTray, target: Target, mut commands: std::vec::IntoIter<Vec<S
         unsafe {
             match row[0].as_str() {
                 "Delay" => {
-                    let weak = tray.as_weak();
-                    slint::Timer::single_shot(
-                        Duration::from_millis(arg.parse().unwrap()),
-                        move || {
-                            if let Some(t) = weak.upgrade() {
-                                execute(t, target, commands);
-                            }
-                        },
-                    );
+                    host.after(arg.parse().unwrap(), move |host| {
+                        execute(host, target, commands)
+                    });
                     return;
                 }
                 "Window" if matches!(arg, "TaskView" | "Switch") => {
@@ -1036,46 +1076,82 @@ fn execute(tray: AppTray, target: Target, mut commands: std::vec::IntoIter<Vec<S
                         return;
                     }
                 }
-                "Execute" | "OpenUrl" => {
-                    let file: Vec<_> = arg.encode_utf16().chain([0]).collect();
-                    let params: Vec<_> = row
-                        .get(2)
-                        .map_or("", String::as_str)
-                        .encode_utf16()
-                        .chain([0])
-                        .collect();
-                    if ShellExecuteW(
-                        null_mut(),
-                        null(),
-                        file.as_ptr(),
-                        params.as_ptr(),
-                        null(),
-                        SW_SHOWNORMAL,
-                    ) as isize
-                        <= 32
-                    {
-                        notify("打开失败", arg);
-                        return;
-                    }
-                }
-                "System" => {
+                "System" if matches!(arg, "VolumeUp" | "VolumeDown" | "Mute") => {
                     if let Err(e) = system(arg, target.monitor) {
                         notify("系统操作失败", &e.to_string());
                         return;
                     }
                 }
-                "Internal" => match arg {
-                    "Capture" | "OCR" => tray.invoke_capture(arg == "OCR"),
-                    "Settings" => tray.invoke_settings_request(),
-                    "Reopen" => tray.invoke_reopen_last_pin(),
-                    "CloseAll" => tray.invoke_close_all_request(),
-                    "Exit" => return tray.invoke_exit_request(),
-                    _ => {}
+                "Execute" | "OpenUrl" | "Internal" | "System" => match &host {
+                    Host::Helper(out) => {
+                        let more = commands.len() != 0 && !(row[0] == "Internal" && arg == "Exit");
+                        let next = host.clone();
+                        out.command(target.monitor, row, more, move || {
+                            execute(next, target, commands)
+                        });
+                        return;
+                    }
+                    Host::App(weak) => {
+                        let Some(tray) = weak.upgrade() else { return };
+                        if !app_command(&tray, target.monitor, &row) {
+                            return;
+                        }
+                    }
                 },
                 _ => {}
             }
         }
     }
+}
+
+// 只有普通权限主程序负责启动外部程序、系统命令和应用内功能。
+pub fn app_command(tray: &AppTray, monitor: isize, row: &[String]) -> bool {
+    let arg = row[1].as_str();
+    unsafe {
+        match row[0].as_str() {
+            "Execute" | "OpenUrl" => {
+                let file: Vec<_> = arg.encode_utf16().chain([0]).collect();
+                let params: Vec<_> = row
+                    .get(2)
+                    .map_or("", String::as_str)
+                    .encode_utf16()
+                    .chain([0])
+                    .collect();
+                if ShellExecuteW(
+                    null_mut(),
+                    null(),
+                    file.as_ptr(),
+                    params.as_ptr(),
+                    null(),
+                    SW_SHOWNORMAL,
+                ) as isize
+                    <= 32
+                {
+                    notify("打开失败", arg);
+                    return false;
+                }
+            }
+            "System" => {
+                if let Err(e) = system(arg, monitor) {
+                    notify("系统操作失败", &e.to_string());
+                    return false;
+                }
+            }
+            "Internal" => match arg {
+                "Capture" | "OCR" => tray.invoke_capture(arg == "OCR"),
+                "Settings" => tray.invoke_settings_request(),
+                "Reopen" => tray.invoke_reopen_last_pin(),
+                "CloseAll" => tray.invoke_close_all_request(),
+                "Exit" => {
+                    tray.invoke_exit_request();
+                    return false;
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -1268,7 +1344,7 @@ mod tests {
             let s = stroke();
             State {
                 config: s.config.clone(),
-                tray: Default::default(),
+                dispatch: Arc::new(|_| {}),
                 zones: Default::default(),
                 stroke: Some(s),
                 timer: 0,

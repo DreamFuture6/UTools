@@ -95,7 +95,7 @@ fn refresh() {
     });
 }
 
-fn ready() -> bool {
+pub(super) fn ready() -> bool {
     directory().is_ok_and(|dir| installed(&dir))
 }
 
@@ -181,8 +181,7 @@ pub(super) fn cancel_wait() {
 }
 
 fn remove(dir: &Path) -> Result<()> {
-    let mut model = MODEL.lock().unwrap();
-    model.engine = None;
+    MODEL.with_borrow_mut(|m| m.take());
     for (name, _) in FILES {
         let path = dir.join(name);
         if path.exists() {
@@ -238,8 +237,8 @@ fn download_and_recognize() -> Result<()> {
         );
     }
     let image = xcap::image::open("assets/settings.png")?.into_rgba8();
-    let lines = super::recognize(image, dir)?;
-    assert!(lines.iter().any(|l| l.text.contains("UTools")));
+    let lines = super::recognize(image, &super::load(dir, 2)?)?;
+    assert!(lines.iter().any(|(text, ..)| text.contains("UTools")));
     remove(dir)?;
     assert!(!installed(dir));
     Ok(())

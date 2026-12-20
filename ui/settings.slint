@@ -1,6 +1,6 @@
 import { ScrollView } from "std-widgets.slint";
 import {
-    SettingCombo,
+    ComboRow,
     KeyBox,
     Label,
     Hint,
@@ -29,9 +29,8 @@ export component Prompt inherits Window {
     in property <string> heading;
     title: root.heading;
     in property <string> accept-label;
-    in property <string> alternative-label;
     in property <bool> warning;
-    callback accepted(bool);
+    callback accepted();
     width: 428px;
     height: content.preferred-height + 36px;
     no-frame: true;
@@ -39,14 +38,14 @@ export component Prompt inherits Window {
     background: transparent;
     forward-focus: keys;
 
-    function choose(primary: bool) {
-        if root.close() { root.accepted(primary); }
+    function accept-choice() {
+        if root.close() { root.accepted(); }
     }
 
     keys := FocusScope {
         key-pressed(e) => {
             if e.text == Key.Escape { root.close(); return accept; }
-            if e.text == Key.Return { root.choose(true); return accept; }
+            if e.text == Key.Return { root.accept-choice(); return accept; }
             return reject;
         }
     }
@@ -89,19 +88,14 @@ export component Prompt inherits Window {
             alignment: end;
             spacing: 10px;
             if root.accept-label != "": ActionButton {
-                width: root.alternative-label == "" ? 110px : 72px;
                 text: "取消";
                 clicked => { root.close(); }
-            }
-            if root.alternative-label != "": ActionButton {
-                text: root.alternative-label;
-                clicked => { root.choose(false); }
             }
             ActionButton {
                 text: root.accept-label == "" ? "确定" : root.accept-label;
                 primary: !root.warning;
                 danger: root.warning;
-                clicked => { root.choose(true); }
+                clicked => { root.accept-choice(); }
             }
         }
     }
@@ -116,6 +110,7 @@ export { DropZone, ZoneItem } from "drop-zone.slint";
 export { PinnedImage, PinHint } from "pin.slint";
 export { ScrollOverlay, ScrollToolbar } from "scroll.slint";
 export { RecordOverlay, RecordToolbar } from "record.slint";
+export { AudioRecorder } from "audio.slint";
 
 component AppearanceCard inherits Rectangle {
     in property <int> mode;
@@ -229,7 +224,8 @@ export component Settings inherits Window {
     in property <bool> windows-features;
     in property <int> snap: 1;
     in property <int> scroll-level;
-    in property <bool> ocr-unload;
+    in property <int> scroll-limit;
+    in property <int> ocr-unload;
     in property <int> model-progress: -1;
     callback refresh-model();
     callback manage-model();
@@ -257,6 +253,7 @@ export component Settings inherits Window {
     property <int> page: 0;
     property <int> key-tab;
     property <int> other-tab;
+    property <int> performance-tab;
     out property <int> action-kind: root.page == 3 ? 0 : root.page == 2 && root.key-tab == 1 ? 1 :
         root.page == 4 && root.other-tab > 0 ? 1 + root.other-tab : -1;
     changed action-kind => { if root.action-kind > 0 { MouseSettings.refresh(); } }
@@ -383,18 +380,22 @@ export component Settings inherits Window {
                     spacing: 14px;
                     alignment: start;
 
-                    Label {
-                        text: "外观模式";
-                        height: 32px;
-                        font-weight: 600;
-                    }
+                    VerticalLayout {
+                        spacing: 5px;
+                        padding-bottom: 10px;
+                        Label {
+                            text: "外观模式";
+                            height: 32px;
+                            font-weight: 600;
+                        }
 
-                    HorizontalLayout {
-                        spacing: 12px;
-                        for name[i] in ["跟随系统", "浅色", "深色"]: AppearanceCard {
-                            mode: i;
-                            text: name;
-                            selected => { root.set-option(0, i); }
+                        HorizontalLayout {
+                            spacing: 12px;
+                            for name[i] in ["跟随系统", "浅色", "深色"]: AppearanceCard {
+                                mode: i;
+                                text: name;
+                                selected => { root.set-option(0, i); }
+                            }
                         }
                     }
 
@@ -438,8 +439,8 @@ export component Settings inherits Window {
                         toggled(n) => { root.set-option(2, n); }
                     }
                     if root.windows-features: ToggleRow {
-                        title: "以管理员身份启动";
-                        hint: "下次启动时请求管理员权限";
+                        title: "增强权限兼容";
+                        hint: "允许手势和热键操作管理员窗口，拖拽区保持普通权限";
                         checked: root.admin;
                         toggled(n) => { root.set-option(14, n); }
                     }
@@ -472,16 +473,12 @@ export component Settings inherits Window {
                         committed(n) => { root.set-option(7, n); }
                     }
 
-                    if root.windows-features: SettingRow {
+                    if root.windows-features: ComboRow {
                         title: "智能吸附";
                         hint: "单击选中元素或窗口，拖动可自由框选";
-
-                        SettingCombo {
-                            width: 84px;
-                            model: ["元素", "窗口", "关闭"];
-                            current-index: root.snap;
-                            selected(_) => { root.set-option(9, self.current-index); }
-                        }
+                        options: ["元素", "窗口", "关闭"];
+                        value: root.snap;
+                        selected(n) => { root.set-option(9, n); }
                     }
                 }
                 if root.page == 2 || root.page == 4: Tabs {
@@ -559,12 +556,17 @@ export component Settings inherits Window {
                         checked: root.zone-shake;
                         toggled(n) => { root.set-option(11, n); }
                     }
-                    for name[i] in ["行数", "列数"]: NumberRow {
-                        title: name;
-                        minimum: 2;
-                        maximum: 10;
-                        value: i == 0 ? root.zone-rows : root.zone-columns;
-                        committed(n) => { root.set-option(12 + i, n); }
+                    HorizontalLayout {
+                        spacing: 12px;
+                        for name[i] in ["行数", "列数"]: NumberRow {
+                            height: 54px;
+                            horizontal-stretch: 1;
+                            title: name;
+                            minimum: 2;
+                            maximum: 10;
+                            value: i == 0 ? root.zone-rows : root.zone-columns;
+                            committed(n) => { root.set-option(12 + i, n); }
+                        }
                     }
                 }
                 if root.action-kind >= 2: ActionList {
@@ -575,47 +577,62 @@ export component Settings inherits Window {
                     alignment: start;
                     spacing: 12px;
 
-                    SettingRow {
-                        title: "长截图性能";
-                        hint: "档位越高，准确率越高，但计算时间越长";
-
-                        SettingCombo {
-                            width: 84px;
-                            model: ["低", "中", "高"];
-                            current-index: root.scroll-level;
-                            selected(_) => { root.set-option(8, self.current-index); }
+                    Tabs {
+                        items: ["长截图", "OCR"];
+                        current: root.performance-tab;
+                        selected(i) => { root.performance-tab = i; }
+                    }
+                    if root.performance-tab == 0: VerticalLayout {
+                        spacing: 12px;
+                        ComboRow {
+                            title: "长截图性能";
+                            hint: "档位越高，准确率越高，但计算时间越长";
+                            options: ["低", "中", "高"];
+                            value: root.scroll-level;
+                            selected(n) => { root.set-option(8, n); }
+                        }
+                        ComboRow {
+                            title: "长截图最大尺寸";
+                            hint: "最长边（px），总像素上限约 " + ["1678", "3355", "5033"][root.scroll-limit] + " 万";
+                            input-width: 96px;
+                            options: ["16,384", "32,768", "49,152"];
+                            value: root.scroll-limit;
+                            selected(n) => { root.set-option(15, n); }
                         }
                     }
-
-                    ToggleRow {
-                        title: "OCR 模型自动卸载";
-                        hint: "每次识别后释放模型内存，关闭后可加快下次识别";
-                        checked: root.ocr-unload;
-                        toggled(n) => { root.set-option(5, n); }
-                    }
-
-                    NumberRow {
-                        title: "OCR 推理线程数";
-                        hint: "模型推理所用 CPU 线程数量，影响识别速度（重启后生效）";
-                        minimum: 1;
-                        maximum: 6;
-                        value: root.ocr-threads;
-                        committed(n) => { root.set-option(6, n); }
-                    }
-
-                    SettingRow {
-                        init => { root.refresh-model(); }
-                        title: "OCR 识别模型";
-                        hint: root.model-progress < 0 ? "未安装 · 30.65 MB" : root.model-progress == 100 ? "已安装 · 30.65 MB" : "正在下载 · " + root.model-progress + "%";
-
-                        if root.model-progress < 0 || root.model-progress == 100: ActionButton {
-                            text: root.model-progress == 100 ? "删除模型" : "下载模型";
-                            primary: root.model-progress < 0;
-                            danger: root.model-progress == 100;
-                            clicked => { root.manage-model(); }
+                    if root.performance-tab == 1: VerticalLayout {
+                        spacing: 12px;
+                        ComboRow {
+                            title: "OCR 模型自动卸载";
+                            hint: "释放 OCR 模型的内存，但会影响 OCR 识别速度";
+                            input-width: 110px;
+                            options: ["立即", "空闲 1 分钟", "空闲 5 分钟", "关闭"];
+                            value: root.ocr-unload;
+                            selected(n) => { root.set-option(5, n); }
                         }
-                        if root.model-progress >= 0 && root.model-progress < 100: DownloadProgress {
-                            percent: root.model-progress;
+                        NumberRow {
+                            title: "OCR 推理线程数";
+                            hint: "模型推理所用 CPU 线程数量，影响识别速度（重启后生效）";
+                            minimum: 1;
+                            maximum: 6;
+                            value: root.ocr-threads;
+                            committed(n) => { root.set-option(6, n); }
+                        }
+
+                        SettingRow {
+                            init => { root.refresh-model(); }
+                            title: "OCR 识别模型";
+                            hint: root.model-progress < 0 ? "未安装 · 30.65 MB" : root.model-progress == 100 ? "已安装 · 30.65 MB" : "正在下载 · " + root.model-progress + "%";
+
+                            if root.model-progress < 0 || root.model-progress == 100: ActionButton {
+                                text: root.model-progress == 100 ? "删除模型" : "下载模型";
+                                primary: root.model-progress < 0;
+                                danger: root.model-progress == 100;
+                                clicked => { root.manage-model(); }
+                            }
+                            if root.model-progress >= 0 && root.model-progress < 100: DownloadProgress {
+                                percent: root.model-progress;
+                            }
                         }
                     }
                 }
@@ -653,7 +670,7 @@ export component Settings inherits Window {
                     }
 
                     Label {
-                        text: "截图 · 贴图 · 长截图 · 录屏 · 全局鼠标";
+                        text: "截图 · 贴图 · 长截图 · 录屏 · 录音 · 全局鼠标";
                         horizontal-alignment: center;
                     }
 

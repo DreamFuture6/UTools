@@ -153,6 +153,19 @@ export component ToggleRow inherits SettingRow {
     }
 }
 
+export component ComboRow inherits SettingRow {
+    in property <length> input-width: 84px;
+    in property <[string]> options <=> combo.model;
+    in property <int> value;
+    callback selected(int);
+
+    combo := SettingCombo {
+        width: root.input-width;
+        current-index: root.value;
+        selected(_) => { root.selected(self.current-index); }
+    }
+}
+
 export component NumberRow inherits SettingRow {
     in property <int> minimum;
     in property <int> maximum;

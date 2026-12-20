@@ -1,10 +1,18 @@
-// WASAPI 采集及混音，在录屏线程中与视频共用同一个 MP4 写入器。
-use super::{Result, Spec};
-use std::collections::VecDeque;
+// 录屏与独立录音共用 WASAPI 采集、混音和 AAC 编码。
+use super::{
+    CANCELLED, MfPlatform, PAUSED, RO_INIT_MULTITHREADED, RUNNING, Result, STOPPED, WinRt,
+};
+use std::{
+    collections::VecDeque,
+    sync::atomic::{AtomicU8, AtomicU16, AtomicU64, Ordering::Relaxed},
+    thread,
+    time::{Duration, Instant},
+};
 use windows::Win32::{
     Media::{Audio::*, MediaFoundation::*},
     System::Com::{CLSCTX_ALL, CoCreateInstance},
 };
+use windows::core::{HSTRING, PCWSTR};
 
 pub(super) const RATE: u32 = 48_000;
 const FORMAT: WAVEFORMATEX = WAVEFORMATEX {
@@ -113,20 +121,24 @@ pub(super) struct Track {
 }
 
 impl Track {
-    pub fn new(writer: &IMFSinkWriter, spec: Spec) -> Result<Option<Self>> {
-        if !spec.system_audio && !spec.microphone {
+    pub fn new(
+        writer: &IMFSinkWriter,
+        system_audio: bool,
+        microphone: bool,
+    ) -> Result<Option<Self>> {
+        if !system_audio && !microphone {
             return Ok(None);
         }
 
         unsafe {
             let devices = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
             let mut inputs = Vec::new();
-            if spec.system_audio {
+            if system_audio {
                 inputs.push(
                     Input::new(&devices, eRender).map_err(|e| format!("无法采集电脑音频：{e}"))?,
                 );
             }
-            if spec.microphone {
+            if microphone {
                 inputs.push(
                     Input::new(&devices, eCapture).map_err(|e| format!("无法采集麦克风：{e}"))?,
                 );
@@ -143,8 +155,14 @@ impl Track {
         }
     }
 
-    // 以视频有效时间为准，暂停时排空并停止设备，恢复时重新开始采集。
-    pub fn sync(&mut self, writer: &IMFSinkWriter, pts: i64, running: bool) -> Result<()> {
+    // 以有效录制时间为准，暂停时排空并停止设备，恢复时重新开始采集。
+    pub fn sync(
+        &mut self,
+        writer: &IMFSinkWriter,
+        pts: i64,
+        running: bool,
+        peak: Option<&AtomicU16>,
+    ) -> Result<()> {
         for input in &mut self.inputs {
             if self.running {
                 input.read()?;
@@ -162,7 +180,7 @@ impl Track {
         }
         self.running = running;
 
-        // 留出 30 ms 等待设备送出完整的音频包，暂停或结束时写到视频末尾。
+        // 留出 30 ms 等待设备送出完整的音频包，暂停或结束时写到末尾。
         let until = if running { (pts - 300_000).max(0) } else { pts };
         let end = until * i64::from(RATE) / 10_000_000;
 
@@ -179,25 +197,7 @@ impl Track {
                 }
             }
 
-            let timestamp = |frame: i64| frame * 10_000_000 / i64::from(RATE);
-            let start = timestamp(self.frames);
-            let duration = timestamp(self.frames + count) - start;
-            unsafe {
-                let bytes = (pcm.len() * size_of::<i16>()) as u32;
-                let buffer = MFCreateMemoryBuffer(bytes)?;
-                let mut data = std::ptr::null_mut();
-                buffer.Lock(&mut data, None, None)?;
-                std::ptr::copy_nonoverlapping(pcm.as_ptr().cast::<u8>(), data, bytes as usize);
-                buffer.Unlock()?;
-                buffer.SetCurrentLength(bytes)?;
-
-                let sample = MFCreateSample()?;
-                sample.AddBuffer(&buffer)?;
-                sample.SetSampleTime(start)?;
-                sample.SetSampleDuration(duration)?;
-                writer.WriteSample(self.stream, &sample)?;
-            }
-            self.frames += count;
+            self.write(writer, &pcm, peak)?;
         }
 
         if !running {
@@ -207,4 +207,126 @@ impl Track {
         }
         Ok(())
     }
+
+    fn write(
+        &mut self,
+        writer: &IMFSinkWriter,
+        pcm: &[i16],
+        peak: Option<&AtomicU16>,
+    ) -> Result<()> {
+        if let Some(peak) = peak {
+            peak.fetch_max(
+                pcm.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0),
+                Relaxed,
+            );
+        }
+        let count = (pcm.len() / 2) as i64;
+        let timestamp = |frame: i64| frame * 10_000_000 / i64::from(RATE);
+        let start = timestamp(self.frames);
+        let duration = timestamp(self.frames + count) - start;
+        unsafe {
+            let bytes = size_of_val(pcm) as u32;
+            let buffer = MFCreateMemoryBuffer(bytes)?;
+            let mut data = std::ptr::null_mut();
+            buffer.Lock(&mut data, None, None)?;
+            std::ptr::copy_nonoverlapping(pcm.as_ptr().cast::<u8>(), data, bytes as usize);
+            buffer.Unlock()?;
+            buffer.SetCurrentLength(bytes)?;
+
+            let sample = MFCreateSample()?;
+            sample.AddBuffer(&buffer)?;
+            sample.SetSampleTime(start)?;
+            sample.SetSampleDuration(duration)?;
+            writer.WriteSample(self.stream, &sample)?;
+        }
+        self.frames += count;
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub struct Recording {
+    pub mode: AtomicU8,
+    pub elapsed_ms: AtomicU64,
+    pub peak: AtomicU16,
+}
+
+impl Recording {
+    pub fn record(&self, system: bool, mic: bool) -> Result<Option<tempfile::TempPath>> {
+        let _runtime = WinRt::new(RO_INIT_MULTITHREADED)?;
+        let _platform = MfPlatform::new()?;
+        let (path, writer) = create_writer()?;
+        let mut track = Track::new(&writer, system, mic)?.ok_or("请至少选择一个音源")?;
+        unsafe { writer.BeginWriting()? };
+
+        let mut elapsed = Duration::ZERO;
+        let mut last = Instant::now();
+        loop {
+            let now = Instant::now();
+            if track.running {
+                elapsed += now - last;
+            }
+            last = now;
+            let mode = self.mode.load(Relaxed);
+            if mode == CANCELLED {
+                let _ = unsafe { writer.Finalize() };
+                return Ok(None);
+            }
+            let pts = (elapsed.as_nanos() / 100) as i64;
+            track.sync(&writer, pts, mode == RUNNING, Some(&self.peak))?;
+            self.elapsed_ms.store(elapsed.as_millis() as u64, Relaxed);
+            match mode {
+                STOPPED => {
+                    unsafe { writer.Finalize()? };
+                    if track.frames == 0 {
+                        return Err("没有录到有效音频".into());
+                    }
+                    return Ok(Some(path));
+                }
+                PAUSED => thread::park(),
+                _ => thread::park_timeout(Duration::from_millis(50)),
+            }
+        }
+    }
+}
+
+fn create_writer() -> Result<(tempfile::TempPath, IMFSinkWriter)> {
+    let path = tempfile::Builder::new()
+        .suffix(".m4a")
+        .tempfile()?
+        .into_temp_path();
+    let name = HSTRING::from(path.as_os_str());
+    let writer = unsafe { MFCreateSinkWriterFromURL(PCWSTR(name.as_ptr()), None, None)? };
+    Ok((path, writer))
+}
+
+// 用合成波形验证单独的音轨、峰值和编码时长，不访问用户的音频设备。
+#[test]
+fn audio_only_m4a() -> Result<()> {
+    let _runtime = WinRt::new(RO_INIT_MULTITHREADED)?;
+    let _platform = MfPlatform::new()?;
+    let (path, writer) = create_writer()?;
+    let mut track = Track {
+        stream: add_stream(&writer, 16_000)?,
+        inputs: vec![],
+        running: false,
+        frames: 0,
+    };
+    unsafe { writer.BeginWriting()? };
+    let peak = AtomicU16::default();
+    let pcm: Vec<i16> = (0..9600)
+        .map(|i| if i % 96 < 48 { 8192 } else { -16384 })
+        .collect();
+    for _ in 0..5 {
+        track.write(&writer, &pcm, Some(&peak))?;
+    }
+    assert_eq!(peak.load(Relaxed), 16384);
+    unsafe { writer.Finalize()? };
+    drop(writer);
+    let (reader, duration) = super::open_video(&path)?;
+    assert!((4_500_000..6_000_000).contains(&duration), "{duration}");
+    let audio = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
+    let media = unsafe { reader.GetNativeMediaType(audio, 0)? };
+    assert_eq!(unsafe { media.GetGUID(&MF_MT_SUBTYPE)? }, MFAudioFormat_AAC);
+    Ok(())
 }

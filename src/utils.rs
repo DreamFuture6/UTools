@@ -3,6 +3,9 @@ use slint::winit_030::{WinitWindowAccessor, winit::window::Window};
 use slint::{Image, ModelRc, PhysicalPosition, Rgba8Pixel, SharedPixelBuffer, VecModel};
 use xcap::image::{RgbaImage, imageops};
 
+mod export;
+pub(crate) use export::save_image_dialog;
+
 #[cfg(target_os = "windows")]
 use windows::Win32::{
     Foundation::{HWND, RPC_E_CHANGED_MODE},
@@ -22,31 +25,15 @@ pub(crate) fn image_for_ui(image: &RgbaImage) -> Image {
     ))
 }
 
-// 将归一化选区边界转换为物理像素边界
-pub(crate) fn pixel_bounds(bounds: [f32; 4], width: u32, height: u32) -> [u32; 4] {
-    let edge = |v: f32, n: u32| (v.clamp(0.0, 1.0) * n as f32).round() as u32;
-    let [left, top, right, bottom] = bounds;
-
-    [
-        edge(left, width),
-        edge(top, height),
-        edge(right, width),
-        edge(bottom, height),
-    ]
-}
-
-// 读取截图窗口当前选区，标注、长截图和录屏共用相同的取整规则。
+// 截图、标注、长截图和录屏共用相同的选区取整规则。
 pub(crate) fn capture_bounds(capture: &Capture, (width, height): (u32, u32)) -> [u32; 4] {
-    pixel_bounds(
-        [
-            capture.get_crop_left(),
-            capture.get_crop_top(),
-            capture.get_crop_right(),
-            capture.get_crop_bottom(),
-        ],
-        width,
-        height,
-    )
+    let edge = |v: f32, n: u32| (v.clamp(0.0, 1.0) * n as f32).round() as u32;
+    [
+        edge(capture.get_crop_left(), width),
+        edge(capture.get_crop_top(), height),
+        edge(capture.get_crop_right(), width),
+        edge(capture.get_crop_bottom(), height),
+    ]
 }
 
 pub(crate) fn crop_image(image: &RgbaImage, [left, top, right, bottom]: [u32; 4]) -> RgbaImage {
@@ -56,41 +43,6 @@ pub(crate) fn crop_image(image: &RgbaImage, [left, top, right, bottom]: [u32; 4]
 // 获取系统本地时间
 pub(crate) fn local_timestamp() -> String {
     chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string()
-}
-
-// 弹出系统保存对话框，返回是否成功保存
-pub(crate) fn save_image_dialog(image: &RgbaImage) -> Result<bool> {
-    use xcap::image::ImageFormat;
-
-    let stamp = local_timestamp();
-
-    let Some(mut path) = rfd::FileDialog::new()
-        .set_title("保存截图")
-        .add_filter("PNG 图片", &["png"])
-        .set_file_name(format!("screenshot_{stamp}.png"))
-        .save_file()
-    else {
-        // 用户取消保存，属于正常操作
-        return Ok(false);
-    };
-
-    // 部分平台不会自动添加扩展名
-    if path.extension().is_none() {
-        path.set_extension("png");
-    }
-
-    // 避免扩展名与实际文件格式不一致
-    if !path
-        .extension()
-        .and_then(|s| s.to_str())
-        .is_some_and(|s| s.eq_ignore_ascii_case("png"))
-    {
-        return Err("请使用 .png 扩展名保存截图".into());
-    }
-
-    image.save_with_format(&path, ImageFormat::Png)?;
-
-    Ok(true)
 }
 
 // 将显示器内的逻辑坐标转换为桌面物理坐标。
@@ -146,6 +98,31 @@ pub(crate) fn work_area(w: &Window, pos: PhysicalPosition) -> Option<(i32, i32, 
     }
     let (p, s) = (m.position(), m.size());
     Some((p.x, p.y, s.width as i32, s.height as i32, scale))
+}
+
+// 浮窗在工作区边缘展开时，保留完整的操作区域。
+pub(crate) fn fit_position(
+    mut pos: PhysicalPosition,
+    size: slint::PhysicalSize,
+    (x, y, width, height, _): (i32, i32, i32, i32, f32),
+) -> PhysicalPosition {
+    pos.x = pos.x.clamp(x, x + (width - size.width as i32).max(0));
+    pos.y = pos.y.clamp(y, y + (height - size.height as i32).max(0));
+    pos
+}
+
+// 按鼠标所在屏幕的工作区和缩放比例居中。
+pub(crate) fn center_window(window: &slint::Window, native: &Window) {
+    if let Some((x, y, width, height, scale)) = work_area(native, cursor_position(window)) {
+        let size = native
+            .outer_size()
+            .to_logical::<f64>(native.scale_factor())
+            .to_physical::<i32>(scale.into());
+        window.set_position(PhysicalPosition::new(
+            x + (width - size.width).max(0) / 2,
+            y + (height - size.height).max(0) / 2,
+        ));
+    }
 }
 
 // 工具窗口不显示任务栏图标和系统阴影。

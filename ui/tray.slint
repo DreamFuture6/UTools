@@ -5,6 +5,8 @@ export component AppTray inherits SystemTrayIcon {
     callback capture(bool);
     callback reopen-last-pin();
     callback hotkey(int, bool);
+    callback input-stopped();
+    callback toggle-zone();
     callback show-zone();
 
     callback capture-request(bool);

@@ -2,7 +2,7 @@
 use crate::{
     DropZone, Result, ZoneItem,
     mouse::Config,
-    utils::{cursor_position, model, notify, work_area},
+    utils::{cursor_position, fit_position, model, notify, work_area},
 };
 use slint::{ComponentHandle, SharedString, winit_030::WinitWindowAccessor};
 use std::{
@@ -236,9 +236,7 @@ impl Zone {
     fn refresh(&self, ui: &DropZone) {
         let grid = self.grid.borrow();
         let slots = &grid.0;
-        let vacancy = slots.iter().position(Option::is_none);
         ui.set_count(slots.iter().flatten().count() as i32);
-        ui.set_vacancy(vacancy.map_or(-1, |i| i as i32));
         ui.set_items(model(
             slots
                 .iter()
@@ -344,7 +342,7 @@ impl Zone {
             window.position()
         };
         window.with_winit_window(|w| {
-            let Some((x, y, width, height, scale)) = work_area(w, pos) else {
+            let Some(area @ (_, _, width, height, scale)) = work_area(w, pos) else {
                 return;
             };
             let cell = 94f32
@@ -362,9 +360,7 @@ impl Zone {
                 pos.x -= size.width as i32 / 2;
                 pos.y -= size.height as i32 / 2;
             }
-            pos.x = pos.x.clamp(x, x + (width - size.width as i32).max(0));
-            pos.y = pos.y.clamp(y, y + (height - size.height as i32).max(0));
-            window.set_position(pos);
+            window.set_position(fit_position(pos, size, area));
             window.set_size(size);
         });
     }

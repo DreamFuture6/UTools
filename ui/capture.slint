@@ -89,7 +89,7 @@ export component Capture inherits Window {
     in property <[InkLabel]> ink-labels;
 
     in property <bool> record-supported: false;
-    callback record-request();
+    callback record-request(bool);
 
     callback draw-event(int, float, float); // 0=按下，1=移动，2=松开，3=取消当前笔画
     callback commit-text(string, float, float);
@@ -178,28 +178,25 @@ export component Capture inherits Window {
     in property <image> magnifier-image;
     in property <color> pixel-color: #000000;
     in property <string> pixel-hex: "#000000";
-    in property <string> pixel-rgb: "rgb(0, 0, 0)";
-    in property <bool> magnifier-ready: false;
 
     property <bool> rgb-mode: false;
-    property <string> color-value: root.rgb-mode ? root.pixel-rgb : root.pixel-hex;
-    property <float> sample-u: capture-area.mouse-x / max(1px, root.width); // 鼠标在截图窗口中的归一化水平坐标
-    property <float> sample-v: capture-area.mouse-y / max(1px, root.height); // 鼠标在截图窗口中的归一化垂直坐标
+    property <string> color-value: root.rgb-mode
+        ? "rgb(\{root.pixel-color.red}, \{root.pixel-color.green}, \{root.pixel-color.blue})" : root.pixel-hex;
     property <bool> tracking: root.active-tool == 0 && !root.exporting && (capture-area.has-hover || capture-area.pressed);
     property <bool> magnifier-active: !root.quick && root.tracking && root.show-magnifier;
 
     callback sample-pixel(float, float);
     callback copy-color(string);
 
-    function refresh-magnifier() {
-        if root.magnifier-active {
-            root.sample-pixel(root.sample-u, root.sample-v);
-        }
+    // 水平、竖直坐标同时变化时只取样一次。
+    property <{ u: float, v: float, active: bool }> pointer: {
+        u: capture-area.mouse-x / max(1px, root.width),
+        v: capture-area.mouse-y / max(1px, root.height),
+        active: root.magnifier-active,
+    };
+    changed pointer => {
+        if root.pointer.active { root.sample-pixel(root.pointer.u, root.pointer.v); }
     }
-
-    changed sample-u => { root.refresh-magnifier(); }
-    changed sample-v => { root.refresh-magnifier(); }
-    changed magnifier-active => { root.refresh-magnifier(); }
 
 
     /* =================================
@@ -241,10 +238,10 @@ export component Capture inherits Window {
     property <length> min-size: 2px;
 
     // 0=取消，1=复制，2=保存，3=复制颜色值，4=固定到屏幕，5=文字识别，6=二维码
-    // 后四项为归一化选区边界
-    callback done(int, float, float, float, float);
+    callback done(int);
 
     in property <int> scroll-level;
+    in property <int> scroll-limit;
     callback scroll-request();
     callback selected-screen();
 
@@ -278,7 +275,7 @@ export component Capture inherits Window {
 
         root.cancel-stroke();
         if skip-crop || root.selected {
-            root.done(action, root.crop-left, root.crop-top, root.crop-right, root.crop-bottom);
+            root.done(action);
         }
     }
 
@@ -380,7 +377,7 @@ export component Capture inherits Window {
         if index == 8 { root.finish(0); }
         if index == 9 && root.active-tool == 0 { root.rgb-mode = !root.rgb-mode; }
         if index == 10 && !root.quick && root.tracking {
-            root.sample-pixel(root.sample-u, root.sample-v);
+            root.sample-pixel(root.pointer.u, root.pointer.v);
             root.copy-color(root.color-value);
         }
         return index != 11;
@@ -500,7 +497,7 @@ export component Capture inherits Window {
         }
 
         for i in 8: Rectangle {
-            visible: root.selected && !root.exporting;
+            visible: root.selected && !root.quick && !root.exporting;
             width: 6px;
             height: 6px;
             background: white;
@@ -568,6 +565,7 @@ export component Capture inherits Window {
         }
 
         capture-area := TouchArea {
+            enabled: !root.quick || !root.selected;
             x: 0px;
             y: 0px;
 
@@ -601,7 +599,7 @@ export component Capture inherits Window {
             pointer-event(e) => {
                 if e.kind == PointerEventKind.move {
                     if root.can-preview && !root.quick && root.snap-mode < 2 {
-                        root.probe(root.sample-u, root.sample-v);
+                        root.probe(root.pointer.u, root.pointer.v);
                     }
                     return;
                 }
@@ -615,7 +613,7 @@ export component Capture inherits Window {
                     return;
                 }
                 if e.kind == PointerEventKind.down && e.button == PointerEventButton.right {
-                    root.finish(0);
+                    if !root.quick || !root.dragging { root.finish(0); }
                     return;
                 }
                 if e.button != PointerEventButton.left { return; }
@@ -632,7 +630,7 @@ export component Capture inherits Window {
                             text-editor.focus();
                         } else if root.active-tool != 7 {
                             root.drawing = true;
-                            root.draw-event(0, root.sample-u, root.sample-v);
+                            root.draw-event(0, root.pointer.u, root.pointer.v);
                         }
                         return;
                     }
@@ -652,7 +650,7 @@ export component Capture inherits Window {
                     }
                 } else if e.kind == PointerEventKind.up {
                     if root.drawing {
-                        root.draw-event(2, root.sample-u, root.sample-v);
+                        root.draw-event(2, root.pointer.u, root.pointer.v);
                         root.drawing = false;
                         return;
                     }
@@ -663,16 +661,17 @@ export component Capture inherits Window {
                     root.drag-mode = 0;
                     if !root.selected {
                         root.reset();
+                    } else if root.quick {
+                        root.finish(5);
                     } else if first {
                         root.selected-screen();
-                        if root.quick { root.finish(5); }
                     }
                 }
             }
 
             moved => {
                 if root.drawing {
-                    root.draw-event(1, root.sample-u, root.sample-v);
+                    root.draw-event(1, root.pointer.u, root.pointer.v);
                 } else if root.dragging {
                     root.update-selection();
                 }
@@ -686,7 +685,7 @@ export component Capture inherits Window {
 
         // 一级工具栏
         toolbar := ToolBar {
-            visible: root.selected && !root.dragging && !root.exporting;
+            visible: root.selected && !root.quick && !root.dragging && !root.exporting;
             limit-width: root.width - root.work-left - root.work-right;
 
             // 工具栏与选区右侧对齐，自动避让屏幕边缘
@@ -756,11 +755,18 @@ export component Capture inherits Window {
                 commands: "M7 3 H3 V9 M17 3 H21 V9 M3 15 V21 H7 M21 15 V21 H17 M12 4 V20 M8 8 L12 4 L16 8 M8 16 L12 20 L16 16";
                 clicked => { root.scroll-request(); }
             }
-            ToolButton {
+            if root.record-supported: ToolButton {
+                exporting: root.exporting;
+                tip: "录音";
+                commands: "M3 10 V14 M7.5 6 V18 M12 2 V22 M16.5 7 V17 M21 10 V14";
+                stroke-width: 2px;
+                clicked => { root.record-request(true); }
+            }
+            if root.record-supported: ToolButton {
                 exporting: root.exporting;
                 tip: "录制屏幕";
                 commands: "M2 5 H16 V19 H2 Z M16 10 L22 6 V18 L16 14 Z";
-                clicked => { root.record-request(); }
+                clicked => { root.record-request(false); }
             }
             ToolButton {
                 exporting: root.exporting;
@@ -929,14 +935,12 @@ export component Capture inherits Window {
                 ToolSpinBox {
                     labelText: "不透明度";
                     minimum: 5;
-                    maximum: 100;
                     value <=> root.watermark-opacity;
                 }
 
                 ToolSpinBox {
                     labelText: "间距";
                     minimum: 8;
-                    maximum: 100;
                     value <=> root.watermark-spacing;
                 }
             }
@@ -1001,7 +1005,7 @@ export component Capture inherits Window {
 
         // 局部放大镜
         magnifier := Rectangle {
-            visible: root.magnifier-active && root.magnifier-ready;
+            visible: root.magnifier-active && root.magnifier-image.width > 0;
 
             width: 151px;
             height: 213px;
@@ -1087,27 +1091,12 @@ export component Capture inherits Window {
                     }
                 }
 
-                // 第二行
-                Text {
+                for label[i] in ["切换颜色格式", "复制颜色值"]: Text {
                     x: 0px;
-                    y: 22px;
+                    y: 22px + i * 20px;
                     width: parent.width;
                     height: 18px;
-                    text: root.shortcuts[9] + "：切换颜色格式";
-                    overflow: elide;
-                    color: white;
-                    font-size: 12px;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                }
-
-                // 第三行
-                Text {
-                    x: 0px;
-                    y: 42px;
-                    width: parent.width;
-                    height: 18px;
-                    text: root.shortcuts[10] + "：复制颜色值";
+                    text: root.shortcuts[9 + i] + "：" + label;
                     overflow: elide;
                     color: white;
                     font-size: 12px;

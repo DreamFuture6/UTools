@@ -543,11 +543,13 @@ export component ToolSeparator inherits Rectangle {
 export component ToolButton inherits Rectangle {
     in property <string> tip;
     in property <color> icon-color: Theme.foreground;
+    in property <length> icon-size: 20px;
     in property <bool> icon-filled: false;
     in property <length> stroke-width: 1.6px;
     in property <string> commands;
 
     in property <bool> enabled: true;
+    in property <bool> dimmed: !root.enabled;
     in property <bool> checked: false;
     in property <bool> exporting: false;
 
@@ -556,22 +558,22 @@ export component ToolButton inherits Rectangle {
     width: 32px;
     height: 32px;
     border-radius: 3px;
-    background: !root.enabled ? transparent :
+    background: root.dimmed ? transparent :
         touch.pressed ? Theme.button-pressed :
         root.checked ? Theme.button-checked :
         touch.has-hover ? Theme.button-hover :
         Theme.toolbar-background;
 
     Rectangle {
-        width: 20px;
-        height: 20px;
+        width: root.icon-size;
+        height: self.width;
 
         Path {
             viewbox-width: 24;
             viewbox-height: 24;
-            stroke: root.enabled ? root.icon-color : Theme.icon-disabled;
+            stroke: root.dimmed ? Theme.icon-disabled : root.icon-color;
             stroke-width: root.icon-filled ? 0px : root.stroke-width;
-            fill: root.icon-filled ? (root.enabled ? root.icon-color : Theme.icon-disabled) : transparent;
+            fill: root.icon-filled ? self.stroke : transparent;
             commands: root.commands;
         }
     }

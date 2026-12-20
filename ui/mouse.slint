@@ -36,6 +36,7 @@ export struct ActionRowData {
     conflict: bool,
     title: string,
     detail: string,
+    edge-actions: [string],
     enabled: bool,
 }
 
@@ -174,6 +175,20 @@ component Card inherits Rectangle {
     background: Theme.surface;
 }
 
+component RowList inherits VerticalLayout {
+    in property <length> row-spacing;
+
+    ScrollView {
+        horizontal-scrollbar-policy: always-off;
+        content-width: self.visible-width;
+
+        VerticalLayout {
+            spacing: root.row-spacing;
+            @children
+        }
+    }
+}
+
 // 每次展开时重新查询已打开的窗口，无需后台轮询。
 component AppPicker inherits Rectangle {
     in property <bool> by-window;
@@ -204,18 +219,10 @@ component AppPicker inherits Rectangle {
                 text: "没有可添加的窗口";
                 horizontal-alignment: center;
             }
-            list := ScrollView {
-                x: 5px;
-                y: 5px;
-                width: parent.width - 10px;
-                height: parent.height - 10px;
-                horizontal-scrollbar-policy: always-off;
-                content-width: self.visible-width;
-                content-height: root.apps.length * 48px;
-                for app[i] in root.apps: Rectangle {
-                    y: i * 48px;
+            RowList {
+                padding: 5px;
+                for app in root.apps: Rectangle {
                     height: 48px;
-                    width: list.visible-width;
                     border-radius: 5px;
                     background: row.has-hover && !root.by-window ? Theme.button-hover : transparent;
 
@@ -310,26 +317,52 @@ export component ActionList inherits VerticalLayout {
                 height: 36px;
                 icon: MouseSettings.icons[item.sign];
             }
-            if root.kind >= 2: Rectangle {
-                width: 36px;
-                height: 28px;
-                border-width: 1px;
-                border-radius: 4px;
-                border-color: Theme.icon-disabled;
+            if root.kind >= 2: VerticalLayout {
+                width: root.kind == 2 ? 52px : 36px;
+                alignment: center;
+                cross-axis-alignment: center;
+                spacing: 12px;
+                if root.kind == 2: Label {
+                    text: item.title;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                }
+                Rectangle {
+                    width: 36px;
+                    height: 28px;
+                    border-width: 1px;
+                    border-radius: 4px;
+                    border-color: Theme.icon-disabled;
 
-                Path {
-                    viewbox-width: 36;
-                    viewbox-height: 28;
-                    stroke: Theme.accent;
-                    stroke-width: 3px;
-                    stroke-line-cap: round;
-                    stroke-line-join: round;
-                    commands: ["M1 5V23", "M35 5V23", "M6 1H30", "M6 27H30",
-                        "M1 11V1H11", "M25 1H35V11", "M1 17V27H11", "M25 27H35V17"][item.sign];
+                    Path {
+                        viewbox-width: 36;
+                        viewbox-height: 28;
+                        stroke: Theme.accent;
+                        stroke-width: 3px;
+                        stroke-line-cap: round;
+                        stroke-line-join: round;
+                        commands: ["M1 5V23", "M35 5V23", "M6 1H30", "M6 27H30",
+                            "M1 11V1H11", "M25 1H35V11", "M1 17V27H11", "M25 27H35V17"][item.sign];
+                    }
                 }
             }
 
-            VerticalLayout {
+            if root.kind == 2: VerticalLayout {
+                alignment: center;
+                padding-left: 10px;
+                spacing: 6px;
+                for command[j] in item.edge-actions: HorizontalLayout {
+                    spacing: 10px;
+                    height: 18px;
+                    Label {
+                        width: 32px;
+                        font-size: 13px;
+                        text: ["上滚", "下滚", "中键"][j];
+                    }
+                    Hint { text: command; overflow: elide; }
+                }
+            }
+            if root.kind != 2: VerticalLayout {
                 alignment: center;
                 padding-left: root.kind == 1 ? 0px : 10px;
                 spacing: 3px;
@@ -646,18 +679,10 @@ component GestureSelect inherits Card {
         Card {
             background: Theme.background;
 
-            list := ScrollView {
-                x: 5px;
-                y: 5px;
-                width: parent.width - 10px;
-                height: parent.height - 10px;
-                horizontal-scrollbar-policy: always-off;
-                content-width: self.visible-width;
-                content-height: root.icons.length * 44px;
+            RowList {
+                padding: 5px;
                 for sign[i] in root.icons: Rectangle {
-                    y: 44px * i;
                     height: 44px;
-                    width: list.visible-width;
                     border-radius: 6px;
                     background: item.has-hover ? Theme.button-hover : root.choice == i ? Theme.button-checked : transparent;
 
@@ -744,8 +769,7 @@ export component GestureDialog inherits EditorDialog {
     in property <string> problem;
     callback mode(bool);
     callback validate();
-    callback modify(int, int);
-    callback change-op(int, int);
+    callback new-step(int) -> Instruction;
 
     HorizontalLayout {
         spacing: 12px;
@@ -810,69 +834,66 @@ export component GestureDialog inherits EditorDialog {
     if !root.raw-mode: VerticalLayout {
         spacing: 8px;
 
-        list := ScrollView {
-            horizontal-scrollbar-policy: always-off;
-            content-width: self.visible-width;
-            content-height: rows.preferred-height;
+        RowList {
+            row-spacing: 7px;
+            for step[i] in root.steps: Card {
+                height: step.op == 5 ? 90px : 52px;
 
-            rows := VerticalLayout {
-                width: list.visible-width;
-                height: self.preferred-height;
-                spacing: 7px;
-                for step[i] in root.steps: Card {
-                    height: step.op == 5 ? 90px : 52px;
+                VerticalLayout {
+                    padding: 9px;
+                    spacing: 4px;
 
-                    VerticalLayout {
-                        padding: 9px;
+                    HorizontalLayout {
                         spacing: 4px;
+                        cross-axis-alignment: center;
 
-                        HorizontalLayout {
-                            spacing: 4px;
-                            cross-axis-alignment: center;
+                        Hint {
+                            text: i + 1;
+                            width: 20px;
+                            horizontal-alignment: center;
+                        }
 
-                            Hint {
-                                text: i + 1;
-                                width: 20px;
-                                horizontal-alignment: center;
-                            }
+                        SettingCombo {
+                            width: 142px;
+                            model: root.operations;
+                            current-index: step.op;
+                            selected(_) => { step = root.new-step(self.current-index); root.validate(); }
+                        }
 
-                            SettingCombo {
-                                width: 142px;
-                                model: root.operations;
-                                current-index: step.op;
-                                selected(_) => { root.change-op(i,self.current-index); }
-                            }
-
-                            if step.options.length > 0: SettingCombo {
-                                model: step.options;
-                                current-index: step.choice;
-                                selected(_) => { step.choice = self.current-index; root.validate(); }
-                            }
-                            if step.options.length == 0: LineEdit {
-                                text: step.arg;
-                                placeholder-text: step.op == 0 ? "如 Ctrl+Shift+T" : step.op == 5 ? "程序路径" : step.op == 6 ? "如 https://example.com" : step.op == 7 ? "要输入的文字" : "毫秒";
-                                edited(s) => { step.arg = s; root.validate(); }
-                            }
-                            MoveButtons {
-                                index: i;
-                                count: root.steps.length;
-                                moved(delta) => { root.modify(i, delta); }
-                            }
-
-                            DeleteButton {
-                                enabled: root.kind == 2 || root.steps.length > 1;
-                                clicked => { root.modify(i, 0); }
+                        if step.options.length > 0: SettingCombo {
+                            model: step.options;
+                            current-index: step.choice;
+                            selected(_) => { step.choice = self.current-index; root.validate(); }
+                        }
+                        if step.options.length == 0: LineEdit {
+                            text: step.arg;
+                            placeholder-text: step.op == 0 ? "如 Ctrl+Shift+T" : step.op == 5 ? "程序路径" : step.op == 6 ? "如 https://example.com" : step.op == 7 ? "要输入的文字" : "毫秒";
+                            edited(s) => { step.arg = s; root.validate(); }
+                        }
+                        MoveButtons {
+                            index: i;
+                            count: root.steps.length;
+                            moved(delta) => {
+                                let current = step;
+                                step = root.steps[i + delta];
+                                root.steps[i + delta] = current;
+                                root.validate();
                             }
                         }
 
-                        if step.op == 5: HorizontalLayout {
-                            padding-left: 24px;
+                        DeleteButton {
+                            enabled: root.kind == 2 || root.steps.length > 1;
+                            clicked => { root.steps.remove(i); root.validate(); }
+                        }
+                    }
 
-                            LineEdit {
-                                text: step.extra;
-                                placeholder-text: "启动参数（可选）";
-                                edited(s) => { step.extra = s; root.validate(); }
-                            }
+                    if step.op == 5: HorizontalLayout {
+                        padding-left: 24px;
+
+                        LineEdit {
+                            text: step.extra;
+                            placeholder-text: "启动参数（可选）";
+                            edited(s) => { step.extra = s; root.validate(); }
                         }
                     }
                 }
@@ -890,7 +911,7 @@ export component GestureDialog inherits EditorDialog {
 
             Link {
                 text: "＋ 添加指令";
-                clicked => { root.modify(-1, 0); }
+                clicked => { root.steps.push(root.new-step(0)); root.validate(); }
             }
         }
     }

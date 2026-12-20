@@ -4,37 +4,61 @@ use slint::winit_030::WinitWindowAccessor;
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::{
     cell::RefCell,
-    io::{self, Read, Write},
-    process::{Command, Stdio},
+    io::{self, BufRead, BufReader, Read, Write},
+    process::{Child, Command, Stdio},
     rc::Rc,
-    sync::Mutex,
+    time::Duration,
 };
 use xcap::image::RgbaImage;
 
 pub mod models;
 
 struct ModelCache {
-    unload: bool,
-    threads: usize,
-    engine: Option<Engine>,
+    unload: u8,
+    threads: u8,
+    worker: Option<Worker>,
+    timer: slint::Timer,
 }
 
-static MODEL: Mutex<ModelCache> = Mutex::new(ModelCache {
-    unload: settings::default_ocr_unload(),
-    threads: settings::default_ocr_threads() as usize,
-    engine: None,
-});
-
-// qppocr 的全局线程池只初始化一次，启动时读取此项。
-pub fn set_threads(threads: usize) {
-    MODEL.lock().unwrap().threads = threads;
+thread_local! {
+    static MODEL: RefCell<ModelCache> = RefCell::new(ModelCache {
+        unload: settings::default_ocr_unload(),
+        threads: settings::default_ocr_threads(),
+        worker: None,
+        timer: slint::Timer::default(),
+    });
 }
 
-pub fn set_auto_unload(unload: bool) {
-    let mut model = MODEL.lock().unwrap();
-    model.unload = unload;
-    if unload {
-        model.engine = None;
+pub fn set_threads(threads: u8) {
+    MODEL.with_borrow_mut(|m| m.threads = threads);
+}
+
+pub fn set_auto_unload(mode: u8) {
+    MODEL.with_borrow_mut(|m| {
+        if m.unload != mode {
+            m.unload = mode;
+            m.schedule();
+        }
+    });
+}
+
+impl ModelCache {
+    fn take(&mut self) -> Option<Worker> {
+        self.timer.stop();
+        self.worker.take()
+    }
+
+    fn schedule(&mut self) {
+        self.timer.stop();
+        match self.unload {
+            0 => self.worker = None,
+            1 | 2 if self.worker.is_some() => self.timer.start(
+                slint::TimerMode::SingleShot,
+                Duration::from_secs(if self.unload == 1 { 60 } else { 300 }),
+                || MODEL.with_borrow_mut(|m| m.worker = None),
+            ),
+            _ => {}
+        }
     }
 }
 
@@ -57,15 +81,12 @@ fn load(dir: &std::path::Path, threads: usize) -> Result<Engine> {
     )?)
 }
 
-fn recognize(image: RgbaImage, dir: &std::path::Path) -> Result<Vec<OcrLine>> {
+// 识别进程保留原始 String，主进程收到结果后再转成 Slint 的 OcrLine。
+type WorkerLine = (String, f32, f32, f32, f32);
+
+fn recognize(image: RgbaImage, engine: &Engine) -> Result<Vec<WorkerLine>> {
     use xcap::image::DynamicImage;
 
-    // 加载和推理期间不持锁，避免阻塞配置界面。
-    let (cached, threads) = {
-        let mut model = MODEL.lock().unwrap();
-        (model.engine.take(), model.threads)
-    };
-    let engine = cached.map_or_else(|| load(dir, threads), Ok)?;
     let (w, h) = (image.width() as i32, image.height() as i32);
     let result = engine.run(&Image {
         w,
@@ -75,11 +96,6 @@ fn recognize(image: RgbaImage, dir: &std::path::Path) -> Result<Vec<OcrLine>> {
         orig_h: h,
         data: DynamicImage::ImageRgba8(image).into_rgb8().into_raw(),
     })?;
-    let mut model = MODEL.lock().unwrap();
-    if !model.unload && models::installed(dir) {
-        model.engine = Some(engine);
-    }
-    drop(model);
     Ok(result
         .lines
         .into_iter()
@@ -88,7 +104,7 @@ fn recognize(image: RgbaImage, dir: &std::path::Path) -> Result<Vec<OcrLine>> {
 }
 
 // 模型返回的是选区内的原始像素坐标，按四角取包围框后映射到选区。
-fn text_line(text: String, points: [[f32; 2]; 4], width: f32, height: f32) -> Option<OcrLine> {
+fn text_line(text: String, points: [[f32; 2]; 4], width: f32, height: f32) -> Option<WorkerLine> {
     if text.trim().is_empty() {
         return None;
     }
@@ -103,13 +119,7 @@ fn text_line(text: String, points: [[f32; 2]; 4], width: f32, height: f32) -> Op
     };
     let (x, width) = bounds(0, width);
     let (y, height) = bounds(1, height);
-    (width > 0. && height > 0.).then(|| OcrLine {
-        x,
-        y,
-        width,
-        height,
-        text: text.into(),
-    })
+    (width > 0. && height > 0.).then_some((text, x, y, width, height))
 }
 
 pub fn open(
@@ -175,7 +185,10 @@ pub fn open(
     // 等待原生窗口创建，截图回调返回时原选区已经隐藏。
     let window = window.clone();
     models::confirm(move || {
-        let _ = slint::spawn_local(async move {
+        // 在异步创建原生窗口前占用本次会话，防止快速重复触发截图。
+        window.replace(Some(ui.clone_strong()));
+        let owner = window.clone();
+        if let Err(e) = slint::spawn_local(async move {
             let ready = ui.window().winit_window().await.and_then(|window| {
                 ui.window().set_position(origin);
                 ui.window().set_size(size);
@@ -186,96 +199,119 @@ pub fn open(
                 Ok(())
             });
             if let Err(e) = ready {
+                owner.take();
                 notify("打开文字识别失败", &e.to_string());
                 return;
             }
 
             models::submit(&ui, image);
-            window.replace(Some(ui));
-        });
+        }) {
+            window.take();
+            notify("打开文字识别失败", &e.to_string());
+        }
     });
     Ok(())
 }
 
-// qppocr 会在进程内保留最多 256 MiB 的空闲张量。自动卸载时由同一 EXE
-// 单次推理，进程退出后连同缓冲池一起回收，选区像素只走管道。
-type WorkerLine = (String, f32, f32, f32, f32);
-
+// 同一进程可连续识别多张图。关闭管道时进程退出，连同 qppocr 的张量池一起释放。
 pub fn worker() -> Result<()> {
     let mut input = io::stdin().lock();
-    let mut header = [0; 9];
-    input.read_exact(&mut header)?;
-    let w = u32::from_le_bytes(header[..4].try_into()?);
-    let h = u32::from_le_bytes(header[4..8].try_into()?);
-    set_threads(header[8].into());
-    let mut pixels = Vec::new();
-    input.read_to_end(&mut pixels)?;
-    let image = RgbaImage::from_raw(w, h, pixels).ok_or("选区数据不完整")?;
-    let lines = recognize(image, &models::directory()?)?;
-    let output: Vec<WorkerLine> = lines
-        .into_iter()
-        .map(|l| (l.text.into(), l.x, l.y, l.width, l.height))
-        .collect();
-    serde_json::to_writer(io::stdout().lock(), &output)?;
+    let mut output = io::stdout().lock();
+    let mut engine = None;
+    while !input.fill_buf()?.is_empty() {
+        let mut header = [0; 9];
+        input.read_exact(&mut header)?;
+        let w = u32::from_le_bytes(header[..4].try_into()?);
+        let h = u32::from_le_bytes(header[4..8].try_into()?);
+        let mut image = RgbaImage::new(w, h);
+        input.read_exact(&mut image)?;
+        let engine = match &engine {
+            Some(engine) => engine,
+            None => engine.insert(load(&models::directory()?, header[8].into())?),
+        };
+        serde_json::to_writer(&mut output, &recognize(image, engine)?)?;
+        writeln!(output)?;
+    }
     Ok(())
 }
 
-fn recognize_selection(image: RgbaImage) -> Result<Vec<OcrLine>> {
-    let threads = {
-        let model = MODEL.lock().unwrap();
-        model.unload.then_some(model.threads)
-    };
-    let Some(threads) = threads else {
-        return recognize(image, &models::directory()?);
-    };
-    let mut child = Command::new(std::env::current_exe()?)
-        .arg("--ocr-worker")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let mut input = child.stdin.take().unwrap();
-    let sent = input
-        .write_all(&image.width().to_le_bytes())
-        .and_then(|_| input.write_all(&image.height().to_le_bytes()))
-        .and_then(|_| input.write_all(&[threads as u8]))
-        .and_then(|_| input.write_all(&image));
-    drop(input);
-    drop(image);
-    let output = child.wait_with_output()?;
-    if !output.status.success() {
-        return Err(format!(
-            "OCR 进程退出（{}）{}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr)
-        )
-        .into());
+struct Worker(Child);
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        // wait 会先关闭标准输入，唤醒等待下一帧的识别进程。
+        self.0.stdout.take();
+        let _ = self.0.wait();
     }
-    sent?;
-    let lines: Vec<WorkerLine> = serde_json::from_slice(&output.stdout)?;
-    Ok(lines
-        .into_iter()
-        .map(|(text, x, y, width, height)| OcrLine {
-            text: text.into(),
-            x,
-            y,
-            width,
-            height,
-        })
-        .collect())
+}
+
+impl Worker {
+    fn new() -> Result<Self> {
+        Ok(Self(
+            Command::new(std::env::current_exe()?)
+                .arg("--ocr-worker")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?,
+        ))
+    }
+
+    fn recognize(mut self, image: RgbaImage, threads: u8) -> Result<(Self, Vec<OcrLine>)> {
+        let input = self.0.stdin.as_mut().unwrap();
+        input.write_all(&image.width().to_le_bytes())?;
+        input.write_all(&image.height().to_le_bytes())?;
+        input.write_all(&[threads])?;
+        input.write_all(&image)?;
+        drop(image);
+        let mut line = String::new();
+        if BufReader::new(self.0.stdout.as_mut().unwrap()).read_line(&mut line)? == 0 {
+            let mut error = String::new();
+            self.0.stderr.as_mut().unwrap().read_to_string(&mut error)?;
+            return Err(format!("OCR 进程退出：{error}").into());
+        }
+        let lines = serde_json::from_str::<Vec<WorkerLine>>(&line)?
+            .into_iter()
+            .map(|(text, x, y, width, height)| OcrLine {
+                text: text.into(),
+                x,
+                y,
+                width,
+                height,
+            })
+            .collect();
+        Ok((self, lines))
+    }
 }
 
 fn run(ui: &OcrWindow, image: RgbaImage) {
     ui.set_status("正在识别…".into());
     let weak = ui.as_weak();
+    let (worker, threads) = MODEL.with_borrow_mut(|m| (m.take(), m.threads));
     if let Err(e) = std::thread::Builder::new().spawn(move || {
-        let result = recognize_selection(image).map_err(|e| e.to_string());
-        let _ = weak.upgrade_in_event_loop(move |ui| match result {
-            Ok(lines) if lines.is_empty() => ui.set_status("未识别到文字".into()),
-            Ok(lines) => ui.set_lines(ModelRc::new(VecModel::from(lines))),
-            Err(e) => {
-                ui.set_status("识别失败".into());
-                notify("文字识别失败", &e);
+        let result = worker
+            .map_or_else(Worker::new, Ok)
+            .and_then(|w| w.recognize(image, threads))
+            .map_err(|e| e.to_string());
+        // 即使用户已关闭识别窗口，也从本次推理结束时重新计时。
+        let _ = slint::invoke_from_event_loop(move || {
+            let result = result.map(|(worker, lines)| {
+                MODEL.with_borrow_mut(|m| {
+                    if m.unload != 0 && models::ready() {
+                        m.worker = Some(worker);
+                        m.schedule();
+                    }
+                });
+                lines
+            });
+            let Some(ui) = weak.upgrade() else { return };
+            match result {
+                Ok(lines) if lines.is_empty() => ui.set_status("未识别到文字".into()),
+                Ok(lines) => ui.set_lines(ModelRc::new(VecModel::from(lines))),
+                Err(e) => {
+                    ui.set_status("识别失败".into());
+                    notify("文字识别失败", &e);
+                }
             }
         });
     }) {
@@ -289,19 +325,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn auto_unload_releases_the_cached_engine() -> Result<()> {
-        let recognize = |image| super::recognize(image, std::path::Path::new("assets/ocr"));
+    fn recognize_with_cached_engine() -> Result<()> {
+        let engine = load(std::path::Path::new("assets/ocr"), 2)?;
         let image = xcap::image::open("assets/settings.png")?.into_rgba8();
-        set_threads(2);
-        set_auto_unload(false);
-        let first = recognize(image.clone())?;
-        assert!(first.iter().any(|line| line.text.contains("UTools")));
-        assert!(MODEL.lock().unwrap().engine.is_some());
-        assert_eq!(recognize(image.clone())?.len(), first.len());
-        set_auto_unload(true);
-        assert!(MODEL.lock().unwrap().engine.is_none());
-        assert_eq!(recognize(image)?.len(), first.len());
-        assert!(MODEL.lock().unwrap().engine.is_none());
+        let first = recognize(image.clone(), &engine)?;
+        assert!(first.iter().any(|(text, ..)| text.contains("UTools")));
+        assert_eq!(recognize(image, &engine)?.len(), first.len());
         Ok(())
     }
 
@@ -309,10 +338,7 @@ mod tests {
     fn line_bounds_use_all_corners_and_clip_to_selection() {
         let points = [[20., 10.], [110., 5.], [90., 40.], [10., 55.]];
         let line = text_line("文字".into(), points, 100., 50.).unwrap();
-        assert_eq!(
-            (line.x, line.y, line.width, line.height),
-            (0.1, 0.1, 0.9, 0.9)
-        );
+        assert_eq!(line, ("文字".into(), 0.1, 0.1, 0.9, 0.9));
         assert!(text_line(" ".into(), points, 100., 50.).is_none());
         assert!(text_line("文字".into(), points, 8., 50.).is_none());
     }

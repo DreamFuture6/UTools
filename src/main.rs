@@ -39,16 +39,20 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 slint::include_modules!();
 
 fn main() -> Result<()> {
-    if std::env::args_os()
-        .nth(1)
-        .is_some_and(|arg| arg == "--ocr-worker")
-    {
+    let mut args = std::env::args_os().skip(1);
+    let mode = args.next();
+    if mode.as_deref() == Some("--ocr-worker".as_ref()) {
         return ocr::worker();
     }
 
     // Windows 通知会复用缓存的 WinRT 工厂，主线程在退出时再统一释放。
     #[cfg(target_os = "windows")]
     let _runtime = utils::WinRt::new(windows::Win32::System::WinRT::RO_INIT_SINGLETHREADED)?;
+
+    #[cfg(windows)]
+    if mode.as_deref() == Some("--input-helper".as_ref()) {
+        return settings::input::run(args);
+    }
 
     // 单实例检查，整个运行期间保持文件锁
     let Some(_instance_lock) = single_instance()? else {
@@ -57,20 +61,6 @@ fn main() -> Result<()> {
     };
     let pins = pin::Manager::new()?;
     pins.install_backend()?;
-    let startup = settings::load()?;
-    #[cfg(windows)]
-    let _instance_lock = if startup.1.admin && !is_admin() {
-        drop(_instance_lock);
-        if request_admin()? {
-            return Ok(());
-        }
-        let Some(lock) = single_instance()? else {
-            return Ok(());
-        };
-        lock
-    } else {
-        _instance_lock
-    };
 
     // 注册 Windows 系统通知的应用标识
     #[cfg(target_os = "windows")]
@@ -81,7 +71,7 @@ fn main() -> Result<()> {
     let tray = AppTray::new()?;
     pins.bind_callbacks(&tray);
     let capture = settings::themed(Capture::new()?);
-    settings::init(&tray, &capture, pins.clone(), startup)?;
+    let settings = settings::init(&tray, &capture, pins.clone())?;
 
     // 等待托盘菜单关闭后再截图。
     let weak = tray.as_weak();
@@ -102,6 +92,9 @@ fn main() -> Result<()> {
 
     let result = slint::run_event_loop_until_quit();
 
+    #[cfg(windows)]
+    settings.stop_input();
+    drop(settings);
     drop(tray);
     drop(capture); // 释放截图窗口及其回调，等待仍在运行的录屏任务结束
 
@@ -117,37 +110,6 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
-}
-
-#[cfg(windows)]
-fn is_admin() -> bool {
-    unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() != 0 }
-}
-
-#[cfg(windows)]
-fn request_admin() -> Result<bool> {
-    use std::ptr::{null, null_mut};
-    use windows_sys::{
-        Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
-        core::w,
-    };
-
-    let exe = utils::wide_path(&std::env::current_exe()?);
-    let args = update::updated_pid()
-        .map(|pid| format!("--updated {pid}"))
-        .unwrap_or_default();
-    let args: Vec<_> = args.encode_utf16().chain([0]).collect();
-    Ok(unsafe {
-        ShellExecuteW(
-            null_mut(),
-            w!("runas"),
-            exe.as_ptr(),
-            args.as_ptr(),
-            null(),
-            SW_SHOWNORMAL,
-        )
-    } as isize
-        > 32)
 }
 
 #[cfg(target_os = "windows")]

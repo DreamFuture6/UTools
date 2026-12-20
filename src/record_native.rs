@@ -5,7 +5,7 @@
 use crate::Result;
 use crate::utils::WinRt;
 
-mod audio;
+pub mod audio;
 mod color;
 
 use std::{
@@ -559,7 +559,7 @@ impl Encoder {
 
             let bitrate = original_bitrate(w, h, spec.fps.into());
             let stream = add_video_stream(&writer, w, h, packed(spec.fps, 1), bitrate)?;
-            let audio = audio::Track::new(&writer, spec)?;
+            let audio = audio::Track::new(&writer, spec.system_audio, spec.microphone)?;
             writer.BeginWriting()?;
 
             Ok(Self {
@@ -593,7 +593,7 @@ impl Encoder {
 
     fn sync_audio(&mut self, pts: i64, running: bool) -> Result<()> {
         if let Some(audio) = &mut self.audio {
-            audio.sync(&self.writer, pts, running)?;
+            audio.sync(&self.writer, pts, running, None)?;
         }
         Ok(())
     }

@@ -1,0 +1,176 @@
+import { ToolPanel, ToolButton, ToolSeparator, ToolText } from "controls.slint";
+import { Theme } from "theme.slint";
+
+component AudioButton inherits ToolButton {
+    in property <bool> compact;
+    width: root.compact ? 24px : 32px;
+    height: self.width;
+    icon-size: root.compact ? 16px : 20px;
+}
+
+component AudioSource inherits AudioButton {
+    in-out property <bool> active;
+    checked: root.active;
+    icon-color: root.active ? Theme.accent : Theme.muted;
+    dimmed: false;
+    clicked => { root.active = !root.active; }
+}
+
+export component AudioRecorder inherits Window {
+    title: "UTools 录音";
+    no-frame: true;
+    always-on-top: true;
+    resize-border-width: 0px;
+    background: transparent;
+    in-out property <bool> compact;
+    width: root.compact ? 176px : 232px;
+    height: root.compact ? 68px : 158px;
+
+    // 准备、录制、暂停、处理中、待保存
+    in property <int> phase;
+    property <bool> can-finish: root.phase != 0 && root.phase != 3;
+    in property <int> seconds;
+    in property <int> level: -96;
+    in-out property <bool> system-audio: true;
+    in-out property <bool> microphone;
+    callback action(int);
+    callback move-window();
+    callback resize(length, length);
+    changed compact => { root.resize(root.width, root.height); }
+    pure function pad(n: int) -> string { return (n < 10 ? "0" : "") + n; }
+
+    property <string> elapsed: root.pad(floor(root.seconds / 3600)) + ":" +
+        root.pad(mod(floor(root.seconds / 60), 60)) + ":" + root.pad(mod(root.seconds, 60));
+
+    ToolPanel {
+        border-radius: root.compact ? 8px : 12px;
+        TouchArea {
+            pointer-event(e) => {
+                if e.button == PointerEventButton.left && e.kind == PointerEventKind.down {
+                    root.move-window();
+                }
+            }
+        }
+
+        // 常规模式从左到右，简约模式从下到上。
+        meter := Rectangle {
+            x: root.compact ? 8px : 16px;
+            y: root.compact ? 8px : root.height - 63px;
+            width: root.compact ? 7px : root.width - 32px;
+            height: root.compact ? root.height - 16px : 8px;
+            property <int> count: root.compact ? 15 : 30;
+            for i in meter.count: Rectangle {
+                property <float> fraction: i / meter.count;
+                x: root.compact ? 0px : self.fraction * meter.width;
+                y: root.compact ? (1 - self.fraction) * meter.height - self.height : 0px;
+                width: root.compact ? meter.width : meter.width / meter.count - 2px;
+                height: root.compact ? meter.height / meter.count - 1px : meter.height;
+                border-radius: 1px;
+                background: root.level <= self.fraction * 60 - 60 ? Theme.divider :
+                    self.fraction >= 0.93 ? Theme.danger : self.fraction >= 0.83 ? Theme.warning : Theme.accent;
+            }
+        }
+
+        VerticalLayout {
+            padding: root.compact ? 6px : 12px;
+            padding-left: root.compact ? 20px : 12px;
+            padding-top: 6px;
+            spacing: root.compact ? 4px : 6px;
+            HorizontalLayout {
+                padding-left: root.compact ? 2px : 5px;
+                spacing: root.compact ? 3px : 5px;
+                cross-axis-alignment: center;
+                Rectangle {
+                    width: 8px;
+                    height: 8px;
+                    border-radius: 4px;
+                    background: [Theme.accent, Theme.danger, Theme.warning, Theme.muted, Theme.start][root.phase];
+                }
+                ToolText {
+                    text: root.compact ? root.elapsed : ["录音", "正在录音", "已暂停", "处理中", "待保存"][root.phase];
+                    font-weight: 600;
+                    font-size: root.compact ? 17px : 14px;
+                    horizontal-alignment: root.compact ? center : left;
+                    horizontal-stretch: 1;
+                }
+                AudioButton {
+                    compact: root.compact;
+                    tip: root.compact ? "恢复常规显示" : "简约显示";
+                    commands: root.compact ? "M3 9 V3 H9 M15 3 H21 V9 M21 15 V21 H15 M9 21 H3 V15" :
+                        "M3 9 H9 V3 M15 3 V9 H21 M21 15 H15 V21 M9 21 V15 H3";
+                    icon-color: Theme.muted;
+                    clicked => { root.compact = !root.compact; }
+                }
+                AudioButton {
+                    compact: root.compact;
+                    tip: "关闭录音窗口";
+                    enabled: root.phase != 3;
+                    commands: "M5 5 L19 19 M19 5 L5 19";
+                    icon-color: Theme.muted;
+                    clicked => { root.close(); }
+                }
+            }
+
+            if !root.compact: ToolText {
+                text: root.elapsed;
+                font-family: "Arial";
+                font-size: 37px;
+                font-weight: 600;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            if !root.compact: Rectangle { height: 12px; }
+
+            HorizontalLayout {
+                height: root.compact ? 26px : 38px;
+                alignment: center;
+                cross-axis-alignment: center;
+                spacing: root.compact ? 3px : 5px;
+                AudioSource {
+                    compact: root.compact;
+                    tip: "电脑音频";
+                    active <=> root.system-audio;
+                    enabled: root.phase == 0;
+                    commands: "M3 4 H21 V17 H3 Z M12 17 V21 M7 21 H17";
+                }
+                AudioSource {
+                    compact: root.compact;
+                    tip: "麦克风";
+                    active <=> root.microphone;
+                    enabled: root.phase == 0;
+                    commands: "M8 6 A4 4 0 0 1 16 6 V11 A4 4 0 0 1 8 11 Z M5 11 A7 7 0 0 0 19 11 M12 18 V22 M8 22 H16";
+                }
+                ToolSeparator { width: root.compact ? 7px : 11px; height: root.compact ? 22px : 32px; }
+                AudioButton {
+                    compact: root.compact;
+                    tip: root.phase == 1 ? "暂停录音" : root.phase == 2 ? "继续录音" : "开始录音";
+                    enabled: root.phase < 3 && (root.system-audio || root.microphone);
+                    icon-filled: true;
+                    icon-color: root.phase == 1 ? Theme.warning : root.phase == 2 ? Theme.start : Theme.danger;
+                    commands: root.phase == 1 ? "M5 3 H10 V21 H5 Z M14 3 H19 V21 H14 Z" :
+                        root.phase == 2 ? "M6 3 L21 12 L6 21 Z" : "M23 12 A11 11 0 1 0 1 12 A11 11 0 1 0 23 12 Z";
+                    clicked => { root.action(0); }
+                }
+                AudioButton {
+                    compact: root.compact;
+                    tip: root.phase == 4 ? "保存录音" : "结束录音";
+                    enabled: root.can-finish;
+                    icon-filled: root.phase != 4;
+                    icon-color: root.phase == 4 ? Theme.accent : Theme.danger;
+                    commands: root.phase == 4 ? "M3 3 H17 L21 7 V21 H3 Z M7 3 V10 H16 V3 M7 21 V14 H17 V21" :
+                        "M7 4 H17 Q20 4 20 7 V17 Q20 20 17 20 H7 Q4 20 4 17 V7 Q4 4 7 4 Z";
+                    clicked => { root.action(1); }
+                }
+                AudioButton {
+                    compact: root.compact;
+                    tip: "重新录音";
+                    enabled: root.can-finish;
+                    icon-color: Theme.retry;
+                    stroke-width: 1.8px;
+                    commands: "M3 3 V10 H10 M3.5 10 A9 9 0 1 1 5.6 18.4";
+                    clicked => { root.action(3); }
+                }
+            }
+        }
+    }
+}

@@ -26,9 +26,10 @@ struct Stroke {
     effect: Option<RgbaImage>,
 }
 
-#[derive(Default)]
 pub struct Editor {
-    original: Option<RgbaImage>,
+    // 第一次真正写入标注时才分离原图，长截图和橡皮擦始终读取原图。
+    pub original: Rc<RgbaImage>,
+    pub frame: Rc<RgbaImage>,
     history: Vec<Patch>,
     stroke: Option<Stroke>,
 }
@@ -42,14 +43,22 @@ fn show_frame(ui: &Capture, image: &RgbaImage) {
     ui.set_snapshot(image_for_ui(image));
 }
 
-fn snapshot(ui: &Capture, watermark: bool) -> Result<SharedPixelBuffer<Rgba8Pixel>> {
+fn snapshot(
+    ui: &Capture,
+    frame: &RgbaImage,
+    watermark: bool,
+) -> Result<SharedPixelBuffer<Rgba8Pixel>> {
     ui.set_exporting(true);
     ui.set_watermark_mask(watermark);
     let pixels = ui.window().take_snapshot();
     // 出错时也要先恢复预览。
     ui.set_watermark_mask(false);
     ui.set_exporting(false);
-    Ok(pixels?)
+    let pixels = pixels?;
+    if (pixels.width(), pixels.height()) != frame.dimensions() {
+        return Err("截图窗口像素尺寸与原图不一致，标注未提交".into());
+    }
+    Ok(pixels)
 }
 
 fn point(ui: &Capture, u: f32, v: f32) -> Point {
@@ -231,7 +240,7 @@ fn path_preview(ui: &Capture, s: &mut Stroke, p: Point, released: bool) {
 
 fn preview_stroke(
     ui: &Capture,
-    original: Option<&RgbaImage>,
+    original: &RgbaImage,
     frame: &RgbaImage,
     s: &mut Stroke,
     p: Point,
@@ -270,10 +279,9 @@ fn preview_stroke(
     let denom = dx * dx + dy * dy;
 
     // 马赛克使用选区内坐标，橡皮擦使用原图坐标。
-    let (source, ox, oy) = match (&s.effect, original) {
-        (Some(effect), _) => (effect, left, top),
-        (None, Some(image)) => (image, 0, 0),
-        (None, None) => return show_frame(ui, working),
+    let (source, ox, oy) = match &s.effect {
+        Some(effect) => (effect, left, top),
+        None => (original, 0, 0),
     };
     for y in ys {
         for x in xs.clone() {
@@ -296,34 +304,32 @@ fn preview_stroke(
         }
     }
 
-    show_frame(ui, working);
+    // 松开时由提交步骤显示最终图像。
+    if !released {
+        show_frame(ui, working);
+    }
 }
 
 impl Editor {
-    pub fn original(&self) -> Option<&RgbaImage> {
-        self.original.as_ref()
-    }
-
-    pub fn start(&mut self, image: &RgbaImage) {
-        self.clear();
-        self.original = Some(image.clone());
-    }
-
-    pub fn clear(&mut self) {
-        self.original = None;
-        self.history.clear();
-        self.stroke = None;
+    pub fn new(image: RgbaImage) -> Self {
+        let original = Rc::new(image);
+        Self {
+            frame: original.clone(),
+            original,
+            history: Vec::new(),
+            stroke: None,
+        }
     }
 
     // 只保存真正变化区域的旧像素。
     fn apply(
         &mut self,
         ui: &Capture,
-        frame: &mut RgbaImage,
         after: &impl GenericImageView<Pixel = Rgba<u8>>,
         clip: Clip,
         serial: Option<i32>,
     ) {
+        let frame = self.frame.as_ref();
         let [left, top, right, bottom] = clip;
         let (mut x0, mut y0, mut x1, mut y1) = (right, bottom, left, top);
 
@@ -350,7 +356,12 @@ impl Editor {
         });
 
         let changed = imageops::crop_imm(after, x0, y0, x1 - x0, y1 - y0);
-        imageops::replace(frame, &*changed, x0.into(), y0.into());
+        imageops::replace(
+            Rc::make_mut(&mut self.frame),
+            &*changed,
+            x0.into(),
+            y0.into(),
+        );
 
         if let Some(n) = serial {
             ui.set_serial_next(n.saturating_add(1));
@@ -358,22 +369,12 @@ impl Editor {
     }
 
     // 将 Slint 的路径/文字预览合入当前图像。
-    fn bake(
-        &mut self,
-        ui: &Capture,
-        frame: &mut RgbaImage,
-        clip: Clip,
-        serial: Option<i32>,
-    ) -> Result<()> {
+    fn bake(&mut self, ui: &Capture, clip: Clip, serial: Option<i32>) -> Result<()> {
         if ui.get_ink_path().is_empty() && ui.get_ink_labels().row_count() == 0 {
             return Ok(());
         }
 
-        let mut pixels = snapshot(ui, false)?;
-
-        if pixels.width() != frame.width() || pixels.height() != frame.height() {
-            return Err("截图窗口像素尺寸与原图不一致，标注未提交".into());
-        }
+        let mut pixels = snapshot(ui, &self.frame, false)?;
 
         // 直接借用快照缓冲区，截图保持不透明。
         for pixel in pixels.make_mut_slice() {
@@ -381,53 +382,61 @@ impl Editor {
         }
         let after = ImageBuffer::from_raw(pixels.width(), pixels.height(), pixels.as_bytes())
             .ok_or("无效的标注像素缓冲区")?;
-        self.apply(ui, frame, &after, clip, serial);
+        self.apply(ui, &after, clip, serial);
 
         Ok(())
     }
 
-    fn finish_preview(&mut self, ui: &Capture, frame: &RgbaImage) {
+    // 仅在前一笔被中断时恢复底图，避免每次按下都重新上传整张截图。
+    fn begin(&mut self, ui: &Capture) -> Option<Clip> {
+        if self.stroke.is_some() {
+            self.finish_preview(ui);
+        }
+        let clip @ [left, top, right, bottom] = capture_bounds(ui, self.frame.dimensions());
+        (left < right && top < bottom).then_some(clip)
+    }
+
+    fn finish_preview(&mut self, ui: &Capture) {
         self.stroke = None;
         clear_ink(ui);
-        show_frame(ui, frame);
+        show_frame(ui, &self.frame);
         ui.set_can_undo(!self.history.is_empty());
     }
 
-    fn undo(&mut self, ui: &Capture, frame: &mut RgbaImage) {
+    fn undo(&mut self, ui: &Capture) {
         // 未完成的笔画只取消预览，不消耗撤销记录。
         if self.stroke.is_none()
             && let Some(patch) = self.history.pop()
         {
-            imageops::replace(frame, &patch.before, patch.x.into(), patch.y.into());
+            imageops::replace(
+                Rc::make_mut(&mut self.frame),
+                &patch.before,
+                patch.x.into(),
+                patch.y.into(),
+            );
             if let Some(n) = patch.serial {
                 ui.set_serial_next(n);
             }
         }
-        self.finish_preview(ui, frame);
+        self.finish_preview(ui);
     }
 
-    fn draw(&mut self, ui: &Capture, frame: &mut RgbaImage, kind: i32, u: f32, v: f32) {
+    fn draw(&mut self, ui: &Capture, kind: i32, u: f32, v: f32) {
         if kind == 3 {
-            return self.finish_preview(ui, frame);
+            return self.finish_preview(ui);
         }
 
         let p = point(ui, u, v);
 
         if kind == 0 {
-            self.finish_preview(ui, frame);
-
+            let Some(clip) = self.begin(ui) else { return };
             let tool = ui.get_active_tool();
 
             if !matches!(tool, 1..=4 | 6 | 8 | 9) {
                 return;
             }
 
-            let clip = capture_bounds(ui, frame.dimensions());
-            let [x0, y0, x1, y1] = clip;
-
-            if x1 <= x0 || y1 <= y0 {
-                return;
-            }
+            let frame = self.frame.as_ref();
 
             // 每次按下只生成一次马赛克，拖动时复用。
             let effect = (tool == 8).then(|| {
@@ -464,22 +473,21 @@ impl Editor {
             return;
         };
 
-        preview_stroke(ui, self.original.as_ref(), frame, s, p, kind == 2);
+        preview_stroke(ui, &self.original, &self.frame, s, p, kind == 2);
         if kind == 2 {
             let (clip, serial) = (s.clip, s.serial);
             if let Some(working) = s.working.take() {
-                self.apply(ui, frame, &working, clip, None);
-            } else if let Err(_e) = self.bake(ui, frame, clip, serial) {
+                self.apply(ui, &working, clip, None);
+            } else if let Err(_e) = self.bake(ui, clip, serial) {
                 debug_log!("提交标注失败：{_e}");
             }
 
-            self.finish_preview(ui, frame);
+            self.finish_preview(ui);
         }
     }
 
-    fn text(&mut self, ui: &Capture, frame: &mut RgbaImage, text: SharedString, u: f32, v: f32) {
-        self.finish_preview(ui, frame);
-
+    fn text(&mut self, ui: &Capture, text: SharedString, u: f32, v: f32) {
+        let Some(clip) = self.begin(ui) else { return };
         if text.trim().is_empty() {
             return;
         }
@@ -498,28 +506,22 @@ impl Editor {
             false,
         );
 
-        let clip = capture_bounds(ui, frame.dimensions());
-
-        if let Err(_e) = self.bake(ui, frame, clip, None) {
+        if let Err(_e) = self.bake(ui, clip, None) {
             debug_log!("提交文字失败：{_e}");
         }
 
-        self.finish_preview(ui, frame);
+        self.finish_preview(ui);
     }
 
-    fn watermark(&mut self, ui: &Capture, frame: &mut RgbaImage) {
-        self.finish_preview(ui, frame);
-
+    fn watermark(&mut self, ui: &Capture) {
+        let Some(clip @ [left, top, right, bottom]) = self.begin(ui) else {
+            return;
+        };
         if ui.get_watermark_text().trim().is_empty() {
             return;
         }
 
-        let clip = capture_bounds(ui, frame.dimensions());
-        let [left, top, right, bottom] = clip;
-
-        if right <= left || bottom <= top {
-            return;
-        }
+        let frame = self.frame.as_ref();
 
         // 逻辑坐标到物理像素的缩放比例
         let sx = frame.width() as f32 / ui.get_canvas_width().max(1.);
@@ -535,17 +537,13 @@ impl Editor {
         }
 
         // 黑字白底，按灰度反算文字覆盖率。
-        let pixels = match snapshot(ui, true) {
+        let pixels = match snapshot(ui, frame, true) {
             Ok(pixels) => pixels,
             Err(_e) => {
                 debug_log!("水印渲染失败：{_e}");
                 return;
             }
         };
-
-        if pixels.width() != frame.width() || pixels.height() != frame.height() {
-            return;
-        }
 
         let mask = pixels.as_slice();
         let stride = pixels.width() as usize;
@@ -619,51 +617,46 @@ impl Editor {
             }
         }
 
-        self.apply(ui, frame, &after, clip, None);
-        self.finish_preview(ui, frame);
+        self.apply(ui, &after, clip, None);
+        self.finish_preview(ui);
     }
 }
 
-pub fn install(ui: &Capture, frame: Rc<RefCell<Option<RgbaImage>>>) -> Rc<RefCell<Editor>> {
-    let editor = Rc::new(RefCell::new(Editor::default()));
+pub fn install(ui: &Capture) -> Rc<RefCell<Option<Editor>>> {
+    let editor = Rc::new(RefCell::new(None));
 
     let edit = {
-        let (weak, frame, editor) = (ui.as_weak(), frame.clone(), editor.clone());
-        move |action: &dyn Fn(&mut Editor, &Capture, &mut RgbaImage)| {
+        let (weak, editor) = (ui.as_weak(), editor.clone());
+        move |action: &dyn Fn(&mut Editor, &Capture)| {
             if let Some(ui) = weak.upgrade()
-                && let Some(image) = frame.borrow_mut().as_mut()
+                && let Some(e) = editor.borrow_mut().as_mut()
             {
-                action(&mut editor.borrow_mut(), &ui, image);
+                action(e, &ui);
             }
         }
     };
 
     let draw = edit.clone();
-    ui.on_draw_event(move |kind, u, v| draw(&|e, ui, image| e.draw(ui, image, kind, u, v)));
+    ui.on_draw_event(move |kind, u, v| draw(&|e, ui| e.draw(ui, kind, u, v)));
     let commit = edit.clone();
-    ui.on_commit_text(move |text, u, v| {
-        commit(&|e, ui, image| e.text(ui, image, text.clone(), u, v));
-    });
+    ui.on_commit_text(move |text, u, v| commit(&|e, ui| e.text(ui, text.clone(), u, v)));
     let watermark = edit.clone();
     ui.on_apply_watermark(move || watermark(&Editor::watermark));
     ui.on_undo_edit(move || edit(&Editor::undo));
 
     // 打开截图窗口时，reset 先于新图到达。
-    let (weak, e) = (ui.as_weak(), editor.clone());
+    let (weak, state) = (ui.as_weak(), editor.clone());
     ui.on_reset_edit(move || {
         let Some(ui) = weak.upgrade() else {
             return;
         };
 
-        let mut state = e.borrow_mut();
-        state.stroke = None;
-        state.history.clear();
-
-        if let Some(original) = &state.original {
-            frame.replace(Some(original.clone()));
-            show_frame(&ui, original);
+        if let Some(e) = state.borrow_mut().as_mut() {
+            e.stroke = None;
+            e.history.clear();
+            e.frame = e.original.clone();
+            show_frame(&ui, &e.frame);
         }
-
         clear_ink(&ui);
         ui.set_can_undo(false);
         ui.set_serial_next(1);
@@ -689,8 +682,7 @@ fn undo_and_reset_annotations() -> Result<()> {
 
     platform::set_platform(Box::new(Offscreen))?;
     let ui = Capture::new()?;
-    let frame = Rc::new(RefCell::new(None));
-    let editor = install(&ui, frame.clone());
+    let editor = install(&ui);
     ui.set_serial_next(7);
     ui.set_can_undo(true);
     ui.invoke_reset();
@@ -698,8 +690,9 @@ fn undo_and_reset_annotations() -> Result<()> {
     assert!(!ui.get_can_undo());
 
     let original = RgbaImage::from_pixel(320, 240, Rgba([255; 4]));
-    frame.replace(Some(original.clone()));
-    editor.borrow_mut().start(&original);
+    editor.replace(Some(Editor::new(original)));
+    let original = editor.borrow().as_ref().unwrap().original.clone();
+    let current = || editor.borrow().as_ref().unwrap().frame.clone();
     show_frame(&ui, &original);
     ui.show()?;
     ui.window().set_size(slint::PhysicalSize::new(320, 240));
@@ -720,10 +713,17 @@ fn undo_and_reset_annotations() -> Result<()> {
     assert_eq!(drag(55., 200., 70., 215.), [20, 20, 300, 215]);
     assert_eq!(drag(300., 215., 300., 220.), [20, 20, 300, 220]);
 
+    // 空笔画不应复制底图或增加撤销项。
+    ui.set_active_tool(1);
+    ui.invoke_draw_event(0, 0.5, 0.5);
+    ui.invoke_draw_event(2, 0.5, 0.5);
+    assert!(Rc::ptr_eq(&current(), &original));
+    assert!(!ui.get_can_undo());
+
     ui.set_active_tool(6);
     ui.invoke_draw_event(0, 0.5, 0.5);
     ui.invoke_draw_event(2, 0.5, 0.5);
-    assert!(frame.borrow().as_ref() != Some(&original));
+    assert!(*current() != *original);
     ui.invoke_draw_event(0, 0.3, 0.3);
     ui.invoke_undo_edit();
     assert!(ui.get_can_undo());
@@ -731,7 +731,21 @@ fn undo_and_reset_annotations() -> Result<()> {
     ui.invoke_undo_edit();
     assert!(!ui.get_can_undo());
     assert_eq!(ui.get_serial_next(), 1);
-    assert!(frame.borrow().as_ref() == Some(&original));
+    assert!(*current() == *original);
+    ui.invoke_reset();
+    assert!(Rc::ptr_eq(&current(), &original));
+
+    // 快速 OCR 松手后紧接的右键不能再取消本次识别。
+    ui.set_quick(true);
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    let log = actions.clone();
+    ui.on_done(move |action| log.borrow_mut().push(action));
+    drag(5., 5., 285., 200.);
+    ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position: slint::LogicalPosition::new(285., 200.),
+        button: platform::PointerEventButton::Right,
+    });
+    assert_eq!(actions.take(), [5]);
     ui.hide()?;
     Ok(())
 }
