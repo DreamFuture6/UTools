@@ -3,18 +3,20 @@ import { Theme } from "theme.slint";
 import { ComboBox } from "std-widgets.slint";
 export { ClickArea }
 export component SettingCombo inherits ComboBox {
+    height: 32 * Theme.unit;
+    min-width: 160 * Theme.unit;
     changed accessible-expanded => {
         if !self.accessible-expanded { self.clear-focus(); }
     }
 }
 
 export component Label inherits ToolText {
-    font-size: 14px;
+    font-size: 14 * Theme.unit;
     vertical-alignment: center;
 }
 
 export component Hint inherits Label {
-    font-size: 12px;
+    font-size: 12 * Theme.unit;
     color: Theme.muted;
 }
 
@@ -23,9 +25,9 @@ export component ActionButton inherits Rectangle {
     in property <bool> primary;
     in property <bool> danger;
     callback clicked <=> touch.clicked;
-    width: 110px;
-    height: 34px;
-    border-radius: 7px;
+    width: 110 * Theme.unit;
+    height: 34 * Theme.unit;
+    border-radius: 7 * Theme.unit;
     border-width: root.primary ? 0px : 1px;
     border-color: root.danger ? Theme.danger : touch.has-hover ? Theme.accent : Theme.border;
     background: root.danger ? (touch.has-hover ? Theme.danger : transparent)
@@ -38,7 +40,7 @@ export component ActionButton inherits Rectangle {
         horizontal-alignment: center;
         color: root.danger ? (touch.has-hover ? Theme.light : Theme.danger) : root.primary ? Theme.accent-foreground : Theme.foreground;
         text: root.text;
-        font-size: 13px;
+        font-size: Theme.control-font-size;
         font-weight: root.primary || root.danger ? 700 : 400;
     }
 
@@ -47,9 +49,9 @@ export component ActionButton inherits Rectangle {
 
 export component DownloadProgress inherits Rectangle {
     in property <int> percent;
-    width: 110px;
-    height: 6px;
-    border-radius: 3px;
+    width: 110 * Theme.unit;
+    height: 6 * Theme.unit;
+    border-radius: 3 * Theme.unit;
     background: Theme.divider;
 
     Rectangle {
@@ -63,20 +65,20 @@ export component DownloadProgress inherits Rectangle {
 export component SettingRow inherits Rectangle {
     in property <string> title;
     in property <string> hint;
-    height: 74px;
+    height: 74 * Theme.unit;
     background: Theme.surface;
-    border-radius: 10px;
+    border-radius: 10 * Theme.unit;
     border-color: Theme.divider;
     border-width: 1px;
 
     HorizontalLayout {
-        padding-left: 18px;
-        padding-right: 18px;
+        padding-left: 18 * Theme.unit;
+        padding-right: 18 * Theme.unit;
         cross-axis-alignment: center;
 
         VerticalLayout {
             alignment: center;
-            spacing: 5px;
+            spacing: 5 * Theme.unit;
 
             Label {
                 text: root.title;
@@ -101,16 +103,16 @@ export component KeyBox inherits Rectangle {
     in property <bool> editing;
     in property <bool> conflict;
     callback edit <=> touch.clicked;
-    width: 222px;
-    height: 29px;
-    border-radius: 6px;
+    width: 222 * Theme.unit;
+    height: 29 * Theme.unit;
+    border-radius: 6 * Theme.unit;
     border-width: 1px;
     border-color: root.editing ? Theme.accent : root.conflict ? Theme.danger : touch.has-hover ? Theme.accent : Theme.border;
     background: root.editing ? Theme.button-checked : root.conflict ? Theme.danger.with-alpha(0.10) : Theme.surface;
 
     Label {
         text: root.value;
-        font-size: 13px;
+        font-size: Theme.control-font-size;
         font-weight: 500;
     }
 
@@ -121,16 +123,16 @@ export component Switch inherits Rectangle {
     in property <bool> checked;
     callback toggled <=> touch.clicked;
 
-    width: 40px;
-    height: 24px;
+    width: 40 * Theme.unit;
+    height: 24 * Theme.unit;
     border-radius: self.height / 2;
     background: root.checked ? Theme.accent : Theme.icon-disabled;
     opacity: touch.has-hover ? 0.86 : 1;
 
     Rectangle {
-        width: 16px;
-        height: 16px;
-        border-radius: 8px;
+        width: 16 * Theme.unit;
+        height: 16 * Theme.unit;
+        border-radius: 8 * Theme.unit;
         background: root.checked ? Theme.accent-foreground : Theme.background;
         y: (parent.height - self.height) / 2;
         x: root.checked ? parent.width - self.width - self.y : self.y;
@@ -154,10 +156,11 @@ export component ToggleRow inherits SettingRow {
 }
 
 export component ComboRow inherits SettingRow {
-    in property <length> input-width: 84px;
+    in property <length> input-width: 84 * Theme.unit;
     in property <[string]> options <=> combo.model;
     in property <int> value;
     callback selected(int);
+    changed value => { combo.current-index = root.value; }
 
     combo := SettingCombo {
         width: root.input-width;
@@ -174,7 +177,7 @@ export component NumberRow inherits SettingRow {
     callback committed <=> input.committed;
 
     input := ToolSpinBox {
-        input-width: 84px;
+        input-width: 84 * Theme.unit;
         minimum: root.minimum;
         maximum: root.maximum;
         step-size: root.step;

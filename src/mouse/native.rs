@@ -214,7 +214,7 @@ fn title(hwnd: HWND) -> String {
 pub fn windows() -> Vec<(String, String)> {
     unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> i32 {
         unsafe {
-            if GetPropW(hwnd, w!("UTools.Pin")).is_null()
+            if !ignores_mouse(hwnd)
                 && IsWindowVisible(hwnd) != 0
                 && GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW == 0
                 && let Some(exe) = program(hwnd)
@@ -310,7 +310,7 @@ fn allowed(config: &Config, target: HWND, exe: &str) -> bool {
 fn ignores_mouse(hwnd: HWND) -> bool {
     unsafe {
         !GetPropW(hwnd, w!("UTools.Pin")).is_null()
-            || !GetPropW(hwnd, w!("UTools.DropZone")).is_null()
+            || !GetPropW(hwnd, crate::utils::IGNORE_MOUSE).is_null()
     }
 }
 
@@ -568,8 +568,11 @@ impl State {
             return false;
         }
         let target = unsafe { GetForegroundWindow() };
+        // 置顶的工具窗口可能位于鼠标下方，但没有前台焦点。
+        let hovered = unsafe { GetAncestor(WindowFromPoint(pt), GA_ROOT) };
         if fullscreen(target, screen)
             || ignores_mouse(target)
+            || hovered != target && ignores_mouse(hovered)
             || !c.excluded.is_empty()
                 && program(target).is_some_and(|exe| !allowed(c, target, &exe))
         {
@@ -957,6 +960,7 @@ fn is_app_window(exe: &str, class: &str) -> bool {
 fn can_manage_window(hwnd: HWND) -> bool {
     unsafe {
         IsWindowVisible(hwnd) != 0
+            && !ignores_mouse(hwnd)
             && hwnd != GetShellWindow()
             && hwnd != GetDesktopWindow()
             && program(hwnd).is_some_and(|exe| is_app_window(&exe, &window_class(hwnd)))
@@ -1057,6 +1061,7 @@ fn execute(host: Host, target: Target, mut commands: std::vec::IntoIter<Vec<Stri
                     "Close" => {
                         PostMessageW(hwnd, WM_CLOSE, 0, 0);
                     }
+                    _ if !GetPropW(hwnd, crate::utils::IGNORE_RESIZE).is_null() => {}
                     _ => {
                         let mode = if arg == "Minimize" {
                             SW_MINIMIZE
@@ -1275,6 +1280,15 @@ mod tests {
         };
         assert!(!hwnd.is_null());
         let exe = program(hwnd);
+        assert!(!ignores_mouse(hwnd));
+        crate::utils::mark_window(
+            windows::Win32::Foundation::HWND(hwnd),
+            crate::utils::IGNORE_RESIZE,
+        );
+        assert!(!unsafe { GetPropW(hwnd, crate::utils::IGNORE_RESIZE) }.is_null());
+        assert!(!ignores_mouse(hwnd));
+        crate::utils::exclude_global_mouse(windows::Win32::Foundation::HWND(hwnd));
+        assert!(ignores_mouse(hwnd));
         unsafe {
             DestroyWindow(hwnd);
         }

@@ -125,6 +125,48 @@ pub(crate) fn center_window(window: &slint::Window, native: &Window) {
     }
 }
 
+// 窗口属性让独立运行的输入助手也能识别需要放行的窗口。
+#[cfg(windows)]
+pub(crate) const IGNORE_MOUSE: *const u16 = windows_sys::core::w!("UTools.IgnoreMouse");
+#[cfg(windows)]
+pub(crate) const IGNORE_RESIZE: *const u16 = windows_sys::core::w!("UTools.IgnoreResize");
+
+#[cfg(windows)]
+pub(crate) fn exclude_global_mouse(window: HWND) {
+    mark_window(window, IGNORE_MOUSE);
+}
+
+#[cfg(windows)]
+pub(crate) fn mark_window(window: HWND, property: *const u16) {
+    use windows_sys::Win32::{
+        Foundation::*,
+        UI::{
+            Shell::{DefSubclassProc, SetWindowSubclass},
+            WindowsAndMessaging::*,
+        },
+    };
+
+    unsafe extern "system" fn cleanup(
+        h: HWND,
+        msg: u32,
+        wp: WPARAM,
+        lp: LPARAM,
+        property: usize,
+        _: usize,
+    ) -> LRESULT {
+        unsafe {
+            if msg == WM_NCDESTROY {
+                RemovePropW(h, property as *const u16);
+            }
+            DefSubclassProc(h, msg, wp, lp)
+        }
+    }
+    unsafe {
+        SetWindowSubclass(window.0, Some(cleanup), property as usize, 0);
+        SetPropW(window.0, property, window.0);
+    }
+}
+
 // 工具窗口不显示任务栏图标和系统阴影。
 #[cfg(target_os = "windows")]
 pub(crate) fn prepare_tool_window(window: &Window) {
@@ -154,8 +196,6 @@ pub(crate) fn prepare_tool_window(window: &Window) {
             if msg == WM_STYLECHANGING && wp as i32 == GWL_EXSTYLE {
                 let style = &mut *(lp as *mut STYLESTRUCT);
                 style.styleNew = tool_style(style.styleNew);
-            } else if msg == WM_NCDESTROY {
-                RemovePropW(h, windows_sys::core::w!("UTools.DropZone"));
             }
             DefSubclassProc(h, msg, wp, lp)
         }

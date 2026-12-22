@@ -52,17 +52,27 @@ fn available_icons(
 }
 
 #[test]
-fn available_gestures_exclude_assigned_signs() {
+fn available_gestures_follow_the_edited_list() {
     let all = icons();
-    let mut actions = Config::default().global;
+    let mut c = super::Config::default();
+    let actions = &mut c.mouse.global;
     actions[0].enabled = false;
-    let free = available_icons(&all, &actions, -1);
+    let free = available_icons(&all, actions, -1);
     assert_eq!(free.row_count() + actions.len(), all.row_count());
     let assigned = |icon: GestureIcon| icon.name.as_str() == actions[0].sign;
     assert!(!free.iter().any(assigned));
-    let editing = available_icons(&all, &actions, 0);
+    let editing = available_icons(&all, actions, 0);
     assert_eq!(editing.row_count(), free.row_count() + 1);
     assert!(editing.iter().any(assigned));
+
+    c.mouse.groups.push(Group {
+        actions: actions.clone(),
+        ..Default::default()
+    });
+    let removed = list_mut(&mut c, 0, Some(0)).remove(0);
+    let freed = available_icons(&all, c.mouse.list(Some(0)), -1);
+    assert!(freed.iter().any(|icon| icon.name == removed.sign.as_str()));
+    assert!(c.mouse.global[0] == removed);
 }
 
 fn windows() -> ModelRc<TargetApp> {
@@ -219,18 +229,29 @@ impl Manager {
         self.save(next, None)
     }
 
-    fn update_mouse(&self, edit: impl FnOnce(&mut Config, Option<usize>) -> Result<()>) {
-        let Some(ui) = self.window.borrow().upgrade() else {
-            return;
-        };
-        let g = ui.global::<MouseSettings>();
-        if let Err(e) = self.change_mouse(|c| {
-            let i = group_index(&g, c);
-            edit(c, i)
-        }) {
+    fn update_mouse(&self, edit: impl FnOnce(&mut Config) -> Result<()>) {
+        if let Err(e) = self.change_mouse(edit) {
             self.message("无法保存手势", &e.to_string());
-            refresh(&ui, &self.config.borrow());
+            if let Some(ui) = self.window.borrow().upgrade() {
+                refresh(&ui, &self.config.borrow());
+            }
         }
+    }
+
+    fn confirm_delete(
+        self: &Rc<Self>,
+        target: &str,
+        remove: impl FnOnce(&mut super::Config) + 'static,
+    ) {
+        let m = self.clone();
+        super::prompt(
+            self.window.borrow().upgrade().as_ref(),
+            "确认删除",
+            &format!("确定删除{target}？"),
+            "删除",
+            true,
+            move || m.save_action_change(remove),
+        );
     }
 
     pub(super) fn bind_gestures(self: &Rc<Self>, ui: &Settings) {
@@ -244,7 +265,7 @@ impl Manager {
         g.on_windows(windows);
         let m = self.clone();
         g.on_option(move |key, v| {
-            m.update_mouse(|c, _| {
+            m.update_mouse(|c| {
                 match key {
                     0 => c.enabled = v != 0,
                     1 => c.arrow = v != 0,
@@ -270,7 +291,7 @@ impl Manager {
                 "恢复默认值",
                 false,
                 move || {
-                    m.update_mouse(|c, _| {
+                    m.update_mouse(|c| {
                         c.global = Config::default().global;
                         Ok(())
                     })
@@ -280,7 +301,20 @@ impl Manager {
         let m = self.clone();
         g.on_toggle_action(move |i| m.update_action(i, None));
         let m = self.clone();
-        g.on_modify_action(move |i, delta| m.update_action(i, Some(delta)));
+        g.on_move_action(move |i, delta| m.update_action(i, Some(delta)));
+        let m = self.clone();
+        g.on_remove_action(move |i, name| {
+            let Some(ui) = m.window.borrow().upgrade() else {
+                return;
+            };
+            let kind = ui.get_action_kind();
+            let group = group_index(&ui.global::<MouseSettings>(), &m.config.borrow().mouse);
+            let remove = move |c: &mut super::Config| {
+                list_mut(c, kind, group).remove(i as usize);
+            };
+            let label = if kind == 1 { "全局热键" } else { "动作" };
+            m.confirm_delete(&format!("{label}「{name}」"), remove);
+        });
         let m = self.clone();
         g.on_edit_action(move |i| {
             if let Err(e) = m.edit_action(i) {
@@ -294,13 +328,10 @@ impl Manager {
             }
         });
         let m = self.clone();
-        g.on_remove_group(move || {
-            m.update_mouse(|c, idx| {
-                if let Some(i) = idx {
-                    c.groups.remove(i);
-                }
-                Ok(())
-            })
+        g.on_remove_group(move |name| {
+            m.confirm_delete(&format!("分组「{name}」及其全部动作"), move |c| {
+                c.mouse.groups.retain(|g| g.name != name.as_str());
+            });
         });
         let m = self.clone();
         g.on_exclude(move |rule| {
@@ -311,7 +342,7 @@ impl Manager {
             if let Some(ui) = m.window.borrow().upgrade() {
                 ui.global::<MouseSettings>().set_search("".into());
             }
-            m.update_mouse(|c, _| {
+            m.update_mouse(|c| {
                 if rule.ends_with('|') {
                     return Err("请填写窗口标题关键词".into());
                 }
@@ -323,10 +354,9 @@ impl Manager {
         });
         let m = self.clone();
         g.on_remove_rule(move |rule| {
-            m.update_mouse(|c, _| {
-                c.excluded.retain(|r| r != rule.as_str());
-                Ok(())
-            })
+            m.confirm_delete(&format!("排除规则「{rule}」"), move |c| {
+                c.mouse.excluded.retain(|r| r != rule.as_str());
+            });
         });
     }
 
@@ -376,32 +406,35 @@ impl Manager {
         show_child(Some(&ui), dialog)
     }
 
+    fn save_action_change(&self, edit: impl FnOnce(&mut super::Config)) {
+        let mut c = self.config.borrow().clone();
+        edit(&mut c);
+        if let Err(e) = self.save(c, None) {
+            self.message("无法保存动作", &e.to_string());
+        }
+    }
+
     fn update_action(&self, i: i32, delta: Option<i32>) {
         let Some(ui) = self.window.borrow().upgrade() else {
             return;
         };
-        let mut c = self.config.borrow().clone();
         let kind = ui.get_action_kind();
-        if kind >= 2 {
-            let t = &mut c.mouse.triggers[trigger_index(kind, i)];
-            t.enabled = !t.enabled;
-        } else {
+        self.save_action_change(|c| {
+            if kind >= 2 {
+                let t = &mut c.mouse.triggers[trigger_index(kind, i)];
+                t.enabled = !t.enabled;
+                return;
+            }
             let group = group_index(&ui.global::<MouseSettings>(), &c.mouse);
-            let list = list_mut(&mut c, kind, group);
+            let list = list_mut(c, kind, group);
             match delta {
-                Some(0) => {
-                    list.remove(i as usize);
-                }
                 Some(by) => list.swap(i as usize, (i + by) as usize),
                 None => {
                     let a = &mut list[i as usize];
                     a.enabled = !a.enabled;
                 }
             }
-        }
-        if let Err(e) = self.save(c, None) {
-            self.message("无法保存动作", &e.to_string());
-        }
+        });
     }
 
     fn edit_action(self: &Rc<Self>, index: i32) -> Result<()> {

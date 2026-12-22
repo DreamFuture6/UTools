@@ -127,7 +127,7 @@ export component ScrollToolbar inherits Window {
     resize-border-width: 0px;
     background: transparent;
     width: toolbar.width;
-    height: 40px;
+    height: toolbar.height;
 
     in property <int> image-width;
     in property <int> image-height;
@@ -149,15 +149,15 @@ export component ScrollToolbar inherits Window {
         limit-width: root.available-width * 1px;
 
         ToolText {
-            width: 130px;
+            width: 130 * Theme.unit;
             text: root.image-width + " × " + root.image-height;
-            font-size: 12px;
+            font-size: 12 * Theme.unit;
             horizontal-alignment: center;
             vertical-alignment: center;
         }
 
         direction := ToolComboBox {
-            width: 90px;
+            width: 90 * Theme.unit;
             model: root.directions;
             tip: "选择滚动方向";
             current-index: root.horizontal ? 1 : 0;

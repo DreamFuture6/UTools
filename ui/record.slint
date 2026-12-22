@@ -49,7 +49,7 @@ component Timeline inherits Rectangle {
     callback pause();
 
     // 两个手柄分别位于范围外侧，裁剪区间很短时仍可分别拖动。
-    property <length> grip: 11px;
+    property <length> grip: 11 * Theme.unit;
     property <length> span: max(1px, root.width - 2 * root.grip);
     property <length> left: root.grip + root.span * root.start / root.duration;
     property <length> right: root.grip + root.span * root.end / root.duration;
@@ -75,16 +75,16 @@ component Timeline inherits Rectangle {
     }
 
     Rectangle {
-        height: 8px;
+        height: 8 * Theme.unit;
         border-radius: 3px;
         background: Theme.timeline-outside;
     }
 
     Rectangle {
         // 导轨伸入两侧手柄，避免非整数缩放下分别取整留下像素缝。
-        x: root.left - 1px;
-        width: root.right - root.left + 2px;
-        height: 8px;
+        x: root.left - Theme.unit;
+        width: root.right - root.left + 2 * Theme.unit;
+        height: 8 * Theme.unit;
         background: Theme.timeline-range;
 
         Rectangle {
@@ -97,22 +97,22 @@ component Timeline inherits Rectangle {
     for i in 2: Rectangle {
         x: i == 0 ? root.left - root.grip : root.right;
         width: root.grip;
-        height: 16px;
+        height: 16 * Theme.unit;
         background: Theme.accent;
         border-radius: 3px;
 
         Rectangle {
-            width: 2px;
-            height: 8px;
+            width: 2 * Theme.unit;
+            height: 8 * Theme.unit;
             border-radius: 1px;
             background: Theme.accent-foreground;
         }
     }
 
     Rectangle {
-        x: root.cursor - 1.5px;
-        width: 3px;
-        height: 18px;
+        x: root.cursor - 1.5 * Theme.unit;
+        width: 3 * Theme.unit;
+        height: 18 * Theme.unit;
         border-radius: 1px;
         background: Theme.foreground;
     }
@@ -142,7 +142,7 @@ component Timeline inherits Rectangle {
 component RecordActions inherits HorizontalLayout {
     in property <bool> enabled;
     callback action(int);
-    spacing: 4px;
+    spacing: 4 * Theme.unit;
 
     ToolButton {
         tip: "重新录制";
@@ -216,11 +216,11 @@ export component RecordToolbar inherits Window {
     }
 
     toolbar := ToolBar {
-        horizontal-padding: 10px;
+        horizontal-padding: 10 * Theme.unit;
         visible: !root.preview;
 
         ToolComboBox {
-            width: 68px;
+            width: 68 * Theme.unit;
             model: ["5 FPS", "16 FPS", "24 FPS", "30 FPS", "60 FPS"];
             current-index <=> root.fps-index;
             enabled: root.phase == 0;
@@ -228,9 +228,9 @@ export component RecordToolbar inherits Window {
         }
 
         HorizontalLayout {
-            padding-left: 12px;
-            padding-right: 10px;
-            spacing: 12px;
+            padding-left: 12 * Theme.unit;
+            padding-right: 10 * Theme.unit;
+            spacing: 12 * Theme.unit;
             cross-axis-alignment: center;
 
             ToolCheckBox {
@@ -249,8 +249,8 @@ export component RecordToolbar inherits Window {
         ToolSeparator { }
 
         ToolText {
-            width: 62px;
-            font-size: 14px;
+            width: 62 * Theme.unit;
+            font-size: 14 * Theme.unit;
             text: root.phase == 3 ? "处理中" : root.elapsed;
             horizontal-alignment: center;
             vertical-alignment: center;
@@ -290,19 +290,19 @@ export component RecordToolbar inherits Window {
     panel := ToolPanel {
         visible: root.preview;
         width: actions.preferred-width;
-        height: 66px;
+        height: 66 * Theme.unit;
 
         HorizontalLayout {
-            x: 10px;
-            y: 3px;
-            width: parent.width - 20px;
-            height: 22px;
-            spacing: 10px;
+            x: 10 * Theme.unit;
+            y: 3 * Theme.unit;
+            width: parent.width - 20 * Theme.unit;
+            height: 22 * Theme.unit;
+            spacing: 10 * Theme.unit;
             cross-axis-alignment: center;
 
             timeline := Timeline {
                 horizontal-stretch: 1;
-                height: 22px;
+                height: 22 * Theme.unit;
                 duration: max(0.001, root.duration-seconds);
                 position <=> root.position-seconds;
                 start <=> root.trim-start;
@@ -313,20 +313,20 @@ export component RecordToolbar inherits Window {
             }
 
             ToolText {
-                width: 104px;
+                width: 104 * Theme.unit;
                 text: root.busy ? "正在导出…" :
                     root.time-text(root.position-seconds) + " / " + root.time-text(root.duration-seconds);
-                font-size: 12px;
+                font-size: 12 * Theme.unit;
                 horizontal-alignment: right;
                 vertical-alignment: center;
             }
         }
 
         actions := HorizontalLayout {
-            y: 26px;
-            height: 40px;
-            padding: 4px;
-            spacing: 4px;
+            y: 26 * Theme.unit;
+            height: Theme.toolbar-height;
+            padding: 4 * Theme.unit;
+            spacing: 4 * Theme.unit;
             cross-axis-alignment: center;
 
             ToolButton {
@@ -342,7 +342,7 @@ export component RecordToolbar inherits Window {
                 minimum: 2;
                 maximum: 40;
                 tenths: true;
-                input-width: 62px;
+                input-width: 62 * Theme.unit;
                 value <=> root.speed;
                 enabled: root.ready && !root.busy;
             }
@@ -350,7 +350,7 @@ export component RecordToolbar inherits Window {
             ToolSeparator { }
 
             ToolComboBox {
-                width: 90px;
+                width: 90 * Theme.unit;
                 model: ["原画质", "高清", "均衡", "标清", "流畅", "极小"];
                 current-index <=> root.quality;
                 enabled: !root.busy;

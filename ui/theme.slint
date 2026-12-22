@@ -2,9 +2,13 @@ import { Palette } from "std-widgets.slint";
 
 export global Theme {
     // 所有窗口共用外观配置，默认跟随系统。
-    in property <[int]> appearance: [0, 0];
+    in property <[int]> appearance: [0, 0, 100];
     out property <int> mode: appearance[0];
     out property <int> tone: appearance[1];
+    // 仅缩放控件，选区、图像和标注仍用原始逻辑像素。
+    in-out property <length> unit: appearance[2] * 0.01px;
+    out property <length> control-font-size: 13 * unit;
+    out property <length> toolbar-height: 40 * unit;
     in-out property <ColorScheme> scheme <=> Palette.color-scheme;
     changed mode => {
         scheme = mode == 1 ? ColorScheme.light : mode == 2 ? ColorScheme.dark : ColorScheme.unknown;
@@ -64,9 +68,9 @@ export global Theme {
     out property <color> swatch-border: #b5b5b5;
 
     // 贴图窗口
-    out property <brush> pin-border: Palette.border;
+    out property <brush> pin-border: accent.darker(0.3);
     out property <brush> pin-border-focused: accent;
-    out property <color> pin-glow: #ffffff24;
+    out property <color> pin-glow: pin-border.with-alpha(0.32);
     out property <color> pin-glow-focused: accent.with-alpha(0.55);
 
     // 百分比提示框

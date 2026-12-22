@@ -183,7 +183,7 @@ fn bt709_sps(nal: &[u8]) -> Option<Vec<u8>> {
     bits.truncate(bits.iter().rposition(|&b| b == 1)? + 1);
     bits.resize(bits.len().next_multiple_of(8), 0);
     let mut out = Vec::new();
-    for chunk in bits.chunks_exact(8) {
+    for chunk in bits.as_chunks::<8>().0 {
         let byte = chunk.iter().fold(0u8, |v, &b| (v << 1) | b);
         if byte <= 3 && out.ends_with(&[0, 0]) {
             out.push(3);

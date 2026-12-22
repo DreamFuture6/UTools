@@ -7,6 +7,7 @@ use crate::utils::WinRt;
 
 pub mod audio;
 mod color;
+pub(crate) mod hdr;
 
 use std::{
     mem::ManuallyDrop,
@@ -134,10 +135,19 @@ struct Desktop {
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
     _item: GraphicsCaptureItem,
+    screen: (u32, u32),
+    region: D3D11_BOX,
 }
 
 impl Desktop {
-    fn new(device: &ID3D11Device, spec: Spec) -> Result<Self> {
+    fn new(
+        device: &ID3D11Device,
+        origin: (i32, i32),
+        screen: (u32, u32),
+        [left, top, right, bottom]: [u32; 4],
+        format: DirectXPixelFormat,
+        cursor: bool,
+    ) -> Result<Self> {
         if !GraphicsCaptureSession::IsSupported()? {
             return Err("当前系统不支持 Windows Graphics Capture".into());
         }
@@ -148,30 +158,25 @@ impl Desktop {
 
         // 选择与普通截图相同的显示器
         let point = POINT {
-            x: spec.origin.0 + spec.crop[0] as i32,
-            y: spec.origin.1 + spec.crop[1] as i32,
+            x: origin.0 + left as i32,
+            y: origin.1 + top as i32,
         };
 
         let monitor = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONULL) };
         if monitor.0.is_null() {
-            return Err("找不到录制显示器".into());
+            return Err("找不到采集显示器".into());
         }
 
         let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
         let item: GraphicsCaptureItem = unsafe { interop.CreateForMonitor(monitor)? };
         let size = item.Size()?;
 
-        if (size.Width as u32, size.Height as u32) != spec.screen {
-            return Err("录屏显示器尺寸已经改变，请重新选择区域".into());
+        if (size.Width as u32, size.Height as u32) != screen {
+            return Err("显示器尺寸已改变，请重新选择区域".into());
         }
 
         // 系统 GPU 帧池只保留两个缓冲区
-        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
-            &winrt_device,
-            DirectXPixelFormat::B8G8R8A8UIntNormalized,
-            2,
-            size,
-        )?;
+        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&winrt_device, format, 2, size)?;
 
         let session = pool.CreateCaptureSession(&item)?;
 
@@ -183,18 +188,26 @@ impl Desktop {
             let _ = session.SetIsBorderRequired(false);
         }
 
-        // 保留鼠标光标
-        session.SetIsCursorCaptureEnabled(true)?;
+        session.SetIsCursorCaptureEnabled(cursor)?;
         session.StartCapture()?;
 
         Ok(Self {
             pool,
             session,
             _item: item,
+            screen,
+            region: D3D11_BOX {
+                left,
+                top,
+                front: 0,
+                right,
+                bottom,
+                back: 1,
+            },
         })
     }
 
-    fn latest(&self) -> Result<Option<Direct3D11CaptureFrame>> {
+    fn copy_latest(&self, context: &ID3D11DeviceContext, dest: &ID3D11Texture2D) -> Result<bool> {
         let mut latest: Option<Direct3D11CaptureFrame> = None;
 
         // 丢弃较旧的帧，只保留最新画面
@@ -216,7 +229,21 @@ impl Desktop {
             }
         }
 
-        Ok(latest)
+        let Some(frame) = latest else {
+            return Ok(false);
+        };
+        let size = frame.ContentSize()?;
+        if (size.Width as u32, size.Height as u32) != self.screen {
+            let _ = frame.Close();
+            return Err("采集期间显示器尺寸发生变化".into());
+        }
+        let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
+        unsafe {
+            let source: ID3D11Texture2D = access.GetInterface()?;
+            context.CopySubresourceRegion(dest, 0, 0, 0, 0, &source, 0, Some(&self.region));
+        }
+        frame.Close()?;
+        Ok(true)
     }
 }
 
@@ -238,6 +265,12 @@ fn texture(
     format: DXGI_FORMAT,
     bind_flags: u32,
 ) -> Result<ID3D11Texture2D> {
+    // 无 GPU 绑定的纹理仅用于将截图读回 CPU。
+    let (usage, access) = if bind_flags == 0 {
+        (D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ.0 as u32)
+    } else {
+        (D3D11_USAGE_DEFAULT, 0)
+    };
     let desc = D3D11_TEXTURE2D_DESC {
         Width: width,
         Height: height,
@@ -250,9 +283,9 @@ fn texture(
             Quality: 0,
         },
 
-        Usage: D3D11_USAGE_DEFAULT,
+        Usage: usage,
         BindFlags: bind_flags,
-        CPUAccessFlags: 0,
+        CPUAccessFlags: access,
         MiscFlags: 0,
     };
 
@@ -388,23 +421,8 @@ impl Converter {
         }
     }
 
-    fn convert(&self, source: &ID3D11Texture2D) -> Result<ID3D11Texture2D> {
-        let [l, t, r, b] = self.spec.crop;
-
+    fn convert(&self) -> Result<ID3D11Texture2D> {
         unsafe {
-            // 任意位置的选区裁剪，完全在 GPU 内完成
-            let region = D3D11_BOX {
-                left: l,
-                top: t,
-                front: 0,
-                right: r,
-                bottom: b,
-                back: 1,
-            };
-
-            self.context
-                .CopySubresourceRegion(&self.bgra, 0, 0, 0, 0, source, 0, Some(&region));
-
             // 输出纹理独立，防止编码器仍在读取时被覆盖
             let output = texture(
                 &self.device,
@@ -622,7 +640,14 @@ pub fn record(
     let (device, context) = create_device()?;
     let converter = Converter::new(&device, &context, spec)?;
     let mut encoder = Encoder::new(&device, spec, path)?;
-    let desktop = Desktop::new(&device, spec)?;
+    let desktop = Desktop::new(
+        &device,
+        spec.origin,
+        spec.screen,
+        spec.crop,
+        DirectXPixelFormat::B8G8R8A8UIntNormalized,
+        true,
+    )?;
     let interval = Duration::from_secs_f64(1.0 / spec.fps as f64);
     let nominal_duration = 10_000_000i64 / i64::from(spec.fps);
     let waiting_since = Instant::now();
@@ -671,24 +696,8 @@ pub fn record(
         }
 
         // 获取最新 GPU 帧
-        if let Some(frame) = desktop.latest()? {
-            let size = frame.ContentSize()?;
-
-            if (size.Width as u32, size.Height as u32) != spec.screen {
-                let _ = frame.Close();
-
-                return Err("录制期间显示器尺寸发生变化".into());
-            }
-
-            let surface = frame.Surface()?;
-            let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
-            let source: ID3D11Texture2D = unsafe { access.GetInterface()? };
-            let converted = converter.convert(&source);
-
-            drop(source);
-            frame.Close()?;
-
-            current = Some(converted?);
+        if desktop.copy_latest(&context, &converter.bgra)? {
+            current = Some(converter.convert()?);
         }
 
         let Some(texture) = current.as_ref() else {

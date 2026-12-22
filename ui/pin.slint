@@ -8,13 +8,13 @@ component HintBox inherits Rectangle {
     drop-shadow-color: Theme.shadow;
     drop-shadow-blur: 6px;
     drop-shadow-offset-y: 1px;
-    width: label.preferred-width + 12px;
-    height: max(24px, label.preferred-height + 8px);
+    width: label.preferred-width + 12 * Theme.unit;
+    height: max(24 * Theme.unit, label.preferred-height + 8 * Theme.unit);
 
     label := Text {
         text: root.text;
         color: Theme.pin-hint-foreground;
-        font-size: 12px;
+        font-size: 12 * Theme.unit;
         horizontal-alignment: center;
         vertical-alignment: center;
     }
@@ -52,7 +52,7 @@ export component PinnedImage inherits Window {
         width: root.width;
         height: root.height;
         background: transparent;
-        border-width: 1px;
+        border-width: root.focused ? 1px + 1phx : 1px;
         border-color: root.focused ? Theme.pin-border-focused : Theme.pin-border;
         clip: false;
 
@@ -90,8 +90,8 @@ export component PinnedImage inherits Window {
     }
 
     if root.hint != "": HintBox {
-        x: 3px;
-        y: 3px;
+        x: 3 * Theme.unit;
+        y: 3 * Theme.unit;
         text: root.hint;
     }
 }

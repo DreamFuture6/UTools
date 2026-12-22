@@ -27,7 +27,7 @@ use windows_sys::Win32::UI::{
     Input::KeyboardAndMouse::{GetAsyncKeyState, GetCapture, VK_LBUTTON},
     Shell::{DragQueryFileW, ShellExecuteW},
     WindowsAndMessaging::{
-        GetCursorPos, IDC_SIZEALL, LoadCursorW, SendMessageW, SetCursor, SetPropW, WM_LBUTTONUP,
+        GetCursorPos, IDC_SIZEALL, LoadCursorW, SendMessageW, SetCursor, WM_LBUTTONUP,
         WindowFromPoint,
     },
 };
@@ -51,8 +51,8 @@ pub fn register(window: &Window, ui: &DropZone, zone: &Rc<Zone>) -> crate::Resul
     unsafe {
         let _ = RevokeDragDrop(hwnd);
         RegisterDragDrop(hwnd, &target)?;
-        SetPropW(hwnd.0, windows_sys::core::w!("UTools.DropZone"), hwnd.0);
     }
+    crate::utils::exclude_global_mouse(hwnd);
     let (zone, weak) = (zone.clone(), ui.as_weak());
     ui.on_drag_out(move |index| {
         let (zone, weak) = (zone.clone(), weak.clone());

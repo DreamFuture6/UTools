@@ -23,7 +23,7 @@ export component OcrWindow inherits Window {
     in property <[OcrLine]> lines;
     in property <string> status: "正在识别…";
     out property <length> toolbar-width <=> bar.width;
-    out property <length> toolbar-space: bar.height + 6px;
+    out property <length> toolbar-space: bar.height + 6 * Theme.unit;
     property <bool> show-text;
     callback copy-text([OcrLine], float, float, float, float) -> bool;
     property <float> x0;
@@ -127,12 +127,12 @@ export component OcrWindow inherits Window {
             x: clamp(area.x + area.width - self.width, 0px, root.width - self.width);
             property <length> bottom: area.y + area.height + root.toolbar-space;
             y: bottom <= root.height ? bottom - self.height : max(0px, area.y - root.toolbar-space);
-            horizontal-padding: 8px;
+            horizontal-padding: 8 * Theme.unit;
 
             if root.lines.length == 0: ToolText {
-                width: 80px;
+                width: 80 * Theme.unit;
                 text: root.status;
-                font-size: 13px;
+                font-size: 13 * Theme.unit;
             }
 
             if root.lines.length > 0: ToolButton {

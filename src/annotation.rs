@@ -713,8 +713,23 @@ fn undo_and_reset_annotations() -> Result<()> {
     assert_eq!(drag(55., 200., 70., 215.), [20, 20, 300, 215]);
     assert_eq!(drag(300., 215., 300., 220.), [20, 20, 300, 220]);
 
+    // 窄屏时工具栏贴在左上角。先进入编辑，再点放大后的第二个按钮。
+    let theme = ui.global::<crate::Theme>();
+    theme.set_appearance(ModelRc::from([0, 0, 150]));
+    assert_eq!(theme.get_toolbar_height(), 60.);
+    assert_eq!(drag(30., 30., 30., 30.), [20, 20, 300, 220]);
+    assert_eq!(ui.get_active_tool(), 0);
+    drag(84., 30., 84., 30.);
+    assert_eq!(ui.get_active_tool(), 2);
+    ui.invoke_reset();
+    theme.set_appearance(ModelRc::from([0, 0, 100]));
+    drag(20., 20., 300., 220.);
+    drag(20., 20., 20., 20.);
+    assert_eq!(ui.get_active_tool(), 0);
+    drag(20., 20., 20., 20.);
+    assert_eq!(ui.get_active_tool(), 1);
+
     // 空笔画不应复制底图或增加撤销项。
-    ui.set_active_tool(1);
     ui.invoke_draw_event(0, 0.5, 0.5);
     ui.invoke_draw_event(2, 0.5, 0.5);
     assert!(Rc::ptr_eq(&current(), &original));

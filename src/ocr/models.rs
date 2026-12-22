@@ -236,7 +236,7 @@ fn download_and_recognize() -> Result<()> {
             "{name}"
         );
     }
-    let image = xcap::image::open("assets/settings.png")?.into_rgba8();
+    let image = xcap::image::open("assets/ocr-result.png")?.into_rgba8();
     let lines = super::recognize(image, &super::load(dir, 2)?)?;
     assert!(lines.iter().any(|(text, ..)| text.contains("UTools")));
     remove(dir)?;

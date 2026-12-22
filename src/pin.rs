@@ -10,7 +10,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::{Rc, Weak},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -20,6 +20,8 @@ use winit::{
     window::WindowId,
 };
 use xcap::image::{ImageFormat, RgbaImage};
+
+mod history;
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Record {
@@ -113,6 +115,7 @@ impl CustomApplicationHandler for RenderHandler {
 pub struct Manager {
     dir: PathBuf,
     history_limit: Cell<usize>,
+    history: RefCell<slint::Weak<crate::PinHistory>>,
     closed: RefCell<Vec<Record>>,
     active: RefCell<Vec<Rc<Pin>>>,
     windows: PinWindows,
@@ -138,6 +141,14 @@ fn cursor() -> Result<(f64, f64, bool)> {
         WindowPosition::Physical(p) => (p.x as f64, p.y as f64, false),
         WindowPosition::Logical(p) => (p.x as f64, p.y as f64, true),
     })
+}
+
+fn pin_path(dir: &Path, id: &str) -> PathBuf {
+    dir.join(format!("pin-{id}.png"))
+}
+
+fn load_image(dir: &Path, id: &str) -> Result<RgbaImage> {
+    Ok(xcap::image::open(pin_path(dir, id))?.into_rgba8())
 }
 
 impl Manager {
@@ -169,7 +180,7 @@ impl Manager {
             !r.id.is_empty()
                 && r.id.bytes().all(|c| c.is_ascii_digit() || c == b'-')
                 && r.width.min(r.height) >= 15
-                && dir.join(format!("pin-{}.png", r.id)).is_file()
+                && pin_path(&dir, &r.id).is_file()
                 && seen.insert(r.id.clone())
         });
 
@@ -181,6 +192,7 @@ impl Manager {
         Ok(Rc::new(Self {
             dir,
             history_limit: Cell::new(usize::MAX),
+            history: RefCell::default(),
             closed: RefCell::new(index.closed),
             active: RefCell::new(Vec::new()),
             windows: Rc::new(RefCell::new(HashMap::new())),
@@ -195,7 +207,7 @@ impl Manager {
             .renderer_name("software".into())
             .with_winit_custom_application_handler(RenderHandler(self.windows.clone()));
 
-        // winit 创建隐藏窗口时也会注册任务栏按钮，只在设置窗口显示后启用。
+        // winit 创建隐藏窗口时也会注册任务栏按钮，设置窗口及其弹窗在显示后单独启用。
         #[cfg(windows)]
         let selector = selector.with_winit_window_attributes_hook(|attrs| {
             use winit::platform::windows::WindowAttributesExtWindows;
@@ -219,10 +231,6 @@ impl Manager {
         Ok(())
     }
 
-    fn path(&self, id: &str) -> PathBuf {
-        self.dir.join(format!("pin-{id}.png"))
-    }
-
     pub fn set_history_limit(&self, limit: usize) -> Result<()> {
         let previous = self.history_limit.replace(limit);
         if previous != limit
@@ -244,10 +252,12 @@ impl Manager {
         self.write_index(&closed[excess..], records)?;
         // 索引写入成功后再移除最早关闭的贴图，保留原有保存失败时的回滚逻辑。
         for record in closed.drain(..excess) {
-            if let Err(_e) = fs::remove_file(self.path(&record.id)) {
+            if let Err(_e) = fs::remove_file(pin_path(&self.dir, &record.id)) {
                 debug_log!("删除过期贴图失败：{_e}");
             }
         }
+        drop(closed);
+        self.refresh_history();
         Ok(())
     }
 
@@ -299,7 +309,7 @@ impl Manager {
             zoom: Cell::new(100),
             opacity: Cell::new(100),
         };
-        let path = self.path(&record.id);
+        let path = pin_path(&self.dir, &record.id);
         let mut temp = tempfile::NamedTempFile::new_in(&self.dir)?;
 
         image.write_to(&mut temp, ImageFormat::Png)?;
@@ -312,18 +322,22 @@ impl Manager {
     }
 
     pub fn show_new(&self, pin: Rc<Pin>, position: WindowPosition) -> Result<()> {
-        self.show(&pin, position, false).inspect_err(|_| {
-            let _ = fs::remove_file(self.path(&pin.record.id));
+        self.show(&pin, position, None).inspect_err(|_| {
+            let _ = fs::remove_file(pin_path(&self.dir, &pin.record.id));
         })
     }
 
     pub fn reopen(self: &Rc<Self>) -> Result<()> {
-        let Some(mut record) = self.closed.borrow().last().cloned() else {
+        let Some(index) = self.closed.borrow().len().checked_sub(1) else {
             notify("恢复贴图", "没有可恢复的截图");
             return Ok(());
         };
+        self.restore(index)
+    }
 
-        let image = xcap::image::open(self.path(&record.id))?.into_rgba8();
+    fn restore(self: &Rc<Self>, index: usize) -> Result<()> {
+        let mut record = self.closed.borrow()[index].clone();
+        let image = load_image(&self.dir, &record.id)?;
 
         if image.width().min(image.height()) < 15 {
             return Err("缓存图片尺寸无效".into());
@@ -332,23 +346,24 @@ impl Manager {
         (record.width, record.height) = image.dimensions();
         let position = pin_native::cursor_position()?;
         let pin = Pin::new(self, record, image)?;
-        self.show(&pin, position, true)
+        self.show(&pin, position, Some(index))
     }
 
-    fn show(&self, pin: &Rc<Pin>, position: WindowPosition, restoring: bool) -> Result<()> {
+    fn show(
+        &self,
+        pin: &Rc<Pin>,
+        position: WindowPosition,
+        restoring: Option<usize>,
+    ) -> Result<()> {
         pin.show(position).inspect_err(|_| pin.dispose())?;
         // 恢复贴图时，窗口显示成功后才移出历史。
-        let old = if restoring {
-            self.closed.borrow_mut().pop()
-        } else {
-            None
-        };
+        let old = restoring.map(|i| (i, self.closed.borrow_mut().remove(i)));
         self.active.borrow_mut().push(pin.clone());
 
         if let Err(_e) = self.save() {
             self.active.borrow_mut().pop();
-            if let Some(record) = old {
-                self.closed.borrow_mut().push(record);
+            if let Some((i, record)) = old {
+                self.closed.borrow_mut().insert(i, record);
             }
             pin.dispose();
             return Err(_e);
@@ -388,31 +403,35 @@ impl Manager {
         for pin in pins {
             pin.dispose();
             if destroy && pin.remember.get() {
-                fs::remove_file(self.path(&pin.record.id))?;
+                fs::remove_file(pin_path(&self.dir, &pin.record.id))?;
             }
         }
         Ok(())
     }
 
-    pub fn clear_history(&self) -> Result<()> {
-        self.write_index(&[], vec![])?;
+    pub fn confirm_clear(self: &Rc<Self>, parent: Option<&crate::Settings>) {
+        let pins = self.clone();
+        crate::settings::prompt(
+            parent,
+            "清理截图记录",
+            "确定清理所有已关闭的贴图记录？当前屏幕上的贴图会保留，关闭后仍可恢复。",
+            "清理记录",
+            true,
+            move || match pins.clear_history() {
+                Ok(()) => notify("清理记录", "已清理所有已关闭的贴图记录"),
+                Err(e) => notify("清理记录失败", &e.to_string()),
+            },
+        );
+    }
 
-        self.save_timer.stop();
-        self.closed.borrow_mut().clear();
-
-        // 当前贴图继续显示，但这些旧图以后关闭时不再进入历史
-        for pin in self.active.borrow().iter() {
-            pin.remember.set(false);
+    fn clear_history(&self) -> Result<()> {
+        let closed = self.closed.take();
+        if let Err(e) = self.save() {
+            self.closed.replace(closed);
+            return Err(e);
         }
-
-        for entry in fs::read_dir(&self.dir)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-
-            if name.starts_with("pin-") && name.ends_with(".png") && entry.file_type()?.is_file() {
-                fs::remove_file(entry.path())?;
-            }
+        for record in closed {
+            fs::remove_file(pin_path(&self.dir, &record.id))?;
         }
 
         Ok(())
@@ -436,10 +455,13 @@ impl Manager {
         });
 
         let p = self.clone();
-        app.on_clear_history_request(move || match p.clear_history() {
-            Ok(()) => notify("清除记录", "已清除所有历史截图"),
-            Err(_e) => notify("清除记录失败", &_e.to_string()),
+        app.on_show_history(move || {
+            if let Err(e) = p.show_history() {
+                notify("打开历史贴图失败", &e.to_string());
+            }
         });
+        let p = self.clone();
+        app.on_clear_history_request(move || p.confirm_clear(None));
     }
 }
 
@@ -453,7 +475,7 @@ mod tests {
         let pins = Manager::load(dir.path().into())?;
         for i in 0..16 {
             let id = i.to_string();
-            fs::write(pins.path(&id), [])?;
+            fs::write(pin_path(&pins.dir, &id), [])?;
             pins.closed.borrow_mut().push(Record {
                 id,
                 width: 20,
@@ -465,9 +487,13 @@ mod tests {
         let index = dir.path().join("pins.json");
         // 用目录阻止索引替换，失败时不得提前丢弃记录或 PNG。
         fs::create_dir(&index)?;
+        assert!(pins.clear_history().is_err());
         assert!(pins.set_history_limit(10).is_err());
+        assert!(pins.delete_record("7").is_err());
+        assert_eq!(pins.closed.borrow()[7].id, "7");
+        assert!(pin_path(&pins.dir, "7").exists());
         assert_eq!(pins.closed.borrow().len(), 16);
-        assert!(pins.path("0").exists());
+        assert!(pin_path(&pins.dir, "0").exists());
         fs::remove_dir(&index)?;
         pins.set_history_limit(15)?;
         pins.set_history_limit(10)?;
@@ -476,8 +502,8 @@ mod tests {
             active: vec![],
         };
         assert_eq!(fs::read(&index)?, serde_json::to_vec(&expected)?);
-        assert!(!pins.path("5").exists());
-        assert!(pins.path("6").exists());
+        assert!(!pin_path(&pins.dir, "5").exists());
+        assert!(pin_path(&pins.dir, "6").exists());
         // 模拟退出前仍有贴图，活动记录应接在已关闭的记录之后。
         let (closed, active) = expected.closed.split_at(8);
         pins.write_index(closed, active.iter().collect())?;
@@ -766,7 +792,7 @@ impl Pin {
 
     fn hint(self: &Rc<Self>, text: String) {
         let window = self.ui.window();
-        let scale = window.scale_factor();
+        let scale = window.scale_factor() * self.ui.global::<crate::Theme>().get_unit();
         let size = self.record.size().to_logical(scale);
         if size.width >= 108. && size.height >= 34. {
             self.hide_hint();

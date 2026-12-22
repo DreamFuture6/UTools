@@ -213,13 +213,16 @@ pub struct Zone {
 }
 
 impl Zone {
-    pub fn configure(&self, config: &Config) {
+    pub fn configure(&self, config: &Config, resized: bool) {
         self.enabled.set(config.zone_enabled);
         if !config.zone_enabled {
             self.hide();
         }
         let shape = (config.zone_rows, config.zone_columns);
         if self.shape.replace(shape) == shape {
+            if resized && let Some(ui) = self.window.borrow().upgrade() {
+                self.position(&ui, false);
+            }
             return;
         }
         let mut grid = self.grid.borrow_mut();
@@ -345,12 +348,14 @@ impl Zone {
             let Some(area @ (_, _, width, height, scale)) = work_area(w, pos) else {
                 return;
             };
+            let unit = ui.global::<crate::Theme>().get_unit();
+            let scale = scale * unit;
             let cell = 94f32
                 .min((width as f32 / scale - 24.) / columns as f32)
                 .min((height as f32 / scale - 92.) / rows as f32)
                 .floor()
                 .max(40.);
-            ui.set_cell(cell);
+            ui.set_cell(cell * unit);
             let size = slint::LogicalSize::new(
                 (columns as f32 * cell + 24.).max(184.),
                 rows as f32 * cell + 92.,

@@ -1,0 +1,202 @@
+import { ScrollView } from "std-widgets.slint";
+import { ToolButton } from "controls.slint";
+import { Hint } from "settings-controls.slint";
+import { Theme } from "theme.slint";
+
+export struct HistoryItem {
+    id: string,
+    taken: string,
+    picture: image,
+}
+
+component HistoryButton inherits Rectangle {
+    in property <string> tip <=> button.tip;
+    in property <string> commands <=> button.commands;
+    in property <bool> danger;
+    callback clicked <=> button.clicked;
+    width: 29 * Theme.unit;
+    height: self.width;
+    border-radius: 6 * Theme.unit;
+    background: Theme.toolbar-background;
+    button := ToolButton {
+        width: parent.width;
+        border-radius: parent.border-radius;
+        icon-size: 17 * Theme.unit;
+        icon-color: root.danger ? Theme.danger : Theme.foreground;
+    }
+}
+
+component Preview inherits Rectangle {
+    in property <image> picture;
+    callback dismiss();
+    background: #0009;
+    clip: true;
+    property <length> original-width: root.picture.width * 1phx;
+    property <length> original-height: root.picture.height * 1phx;
+    property <float> fit: min(root.width / root.original-width, root.height / root.original-height);
+    property <float> zoom: min(2.5, root.fit);
+    property <length> dx;
+    property <length> dy;
+
+    pure function limit-offset(offset: length, size: length) -> length {
+        return clamp(offset, -size / 2, size / 2);
+    }
+
+    init => { keys.focus(); }
+    keys := FocusScope {
+        focus-on-click: false;
+        key-pressed(e) => {
+            if e.text == Key.Escape { root.dismiss(); return accept; }
+            return reject;
+        }
+    }
+
+    photo := Image {
+        source: root.picture;
+        width: root.original-width * root.zoom;
+        height: root.original-height * root.zoom;
+        x: (root.width - self.width) / 2 + root.dx;
+        y: (root.height - self.height) / 2 + root.dy;
+        image-fit: fill;
+    }
+
+    TouchArea {
+        property <length> start-x;
+        property <length> start-y;
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down {
+                self.start-x = root.dx;
+                self.start-y = root.dy;
+            }
+        }
+        moved => {
+            if self.pressed {
+                root.dx = root.limit-offset(self.start-x + self.mouse-x - self.pressed-x, photo.width);
+                root.dy = root.limit-offset(self.start-y + self.mouse-y - self.pressed-y, photo.height);
+            }
+        }
+        scroll-event(e) => {
+            if e.delta-y != 0 {
+                let next = clamp(root.zoom * (e.delta-y > 0 ? 1.2 : 1 / 1.2), min(0.1, root.fit), 2.5);
+                let shift = 1 - next / root.zoom;
+                // 以光标为不动点缩放，光标位于遮罩上时取图片最近的边。
+                root.dx += shift * root.limit-offset(self.mouse-x - photo.x - photo.width / 2, photo.width);
+                root.dy += shift * root.limit-offset(self.mouse-y - photo.y - photo.height / 2, photo.height);
+                root.zoom = next;
+            }
+            return accept;
+        }
+    }
+
+    HorizontalLayout {
+        alignment: end;
+        y: 12 * Theme.unit;
+        height: 32 * Theme.unit;
+        padding-right: 12 * Theme.unit;
+        spacing: 8 * Theme.unit;
+        HistoryButton {
+            width: parent.height;
+            border-radius: self.width / 2;
+            tip: "恢复原始大小";
+            commands: "M4 10V4H10M14 4H20V10M20 14V20H14M10 20H4V14M10 10L12 8V16";
+            clicked => { root.zoom = 1; root.dx = 0px; root.dy = 0px; }
+        }
+        HistoryButton {
+            width: parent.height;
+            border-radius: self.width / 2;
+            tip: "关闭预览 (Esc)";
+            commands: "M5 5L19 19M19 5L5 19";
+            clicked => { root.dismiss(); }
+        }
+    }
+}
+
+export component PinHistory inherits Window {
+    title: "  历史贴图";
+    icon: @image-url("../assets/icon.png");
+    background: Theme.background;
+    default-font-size: Theme.control-font-size;
+    width: 508 * Theme.unit;
+    min-height: 2 * root.pitch + root.inset;
+    preferred-height: 3 * root.pitch + root.inset;
+    max-height: 5 * root.pitch + root.inset;
+
+    in-out property <image> preview;
+    property <image> empty;
+    property <length> inset: 8 * Theme.unit;
+
+    in property <[string]> ids;
+    in property <[HistoryItem]> tiles;
+    callback refresh();
+    callback action(string, int);
+    property <length> side: 150 * Theme.unit;
+    property <length> pitch: root.side + 32 * Theme.unit;
+
+    // 只实例化可见行和上下各一行。
+    out property <int> first: 3 * max(0, floor(-scroll.content-y / root.pitch) - 1);
+    out property <int> last: min(ids.length, 3 * (ceil((scroll.visible-height - root.inset - scroll.content-y) / root.pitch) + 1));
+    property <{first: int, last: int, ids: [string]}> viewport: {first: root.first, last: root.last, ids: root.ids};
+    changed viewport => { root.refresh(); }
+
+    if root.ids.length == 0: Hint {
+        text: "暂无历史贴图";
+        horizontal-alignment: center;
+    }
+
+    scroll := ScrollView {
+        horizontal-scrollbar-policy: always-off;
+        vertical-scrollbar-policy: as-needed;
+        content-width: self.visible-width;
+        content-height: max(self.visible-height, ceil(root.ids.length / 3) * root.pitch + root.inset);
+        for item[i] in root.tiles: Rectangle {
+            property <length> gap: (scroll.visible-width - 3 * root.side) / 4;
+            x: self.gap + mod(i, 3) * (root.side + self.gap);
+            y: 12 * Theme.unit + (floor(i / 3) + root.first / 3) * root.pitch;
+            width: root.side;
+            height: root.side;
+            background: Theme.foreground.with-alpha(0.07);
+            border-color: hover.has-hover ? Theme.accent : Theme.foreground.with-alpha(0.22);
+            border-width: 1px;
+
+            Image {
+                width: parent.width - 2px;
+                height: parent.height - 2px;
+                source: item.picture;
+                image-fit: contain;
+            }
+            Hint {
+                y: parent.height;
+                width: parent.width;
+                height: 24 * Theme.unit;
+                text: item.taken;
+                horizontal-alignment: center;
+            }
+            hover := TouchArea {
+                if hover.has-hover: Rectangle {
+                    background: Theme.selection-mask;
+                    HorizontalLayout {
+                        alignment: center;
+                        cross-axis-alignment: center;
+                        spacing: 5 * Theme.unit;
+                        for tool[j] in [
+                            { name: "放大显示", path: "M18 10A8 8 0 1 1 2 10A8 8 0 1 1 18 10M16 16L22 22M6 10H14M10 6V14" },
+                            { name: "贴图", path: "M14 3L21 10L16 13L14 21L3 10L11 7Z M8.5 15.5L3 21" },
+                            { name: "保存", path: "M12 3V16M6 10L12 16L18 10M3 15V21H21V15" },
+                            { name: "删除", path: "M3 6H21M9 6V3H15V6M6 6L7 21H17L18 6M10 10V17M14 10V17" }
+                        ]: HistoryButton {
+                            danger: j == 3;
+                            tip: tool.name;
+                            commands: tool.path;
+                            clicked => { root.action(item.id, j); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if root.preview.width > 0: Preview {
+        picture: root.preview;
+        dismiss => { root.preview = root.empty; }
+    }
+}

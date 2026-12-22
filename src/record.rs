@@ -118,6 +118,10 @@ impl Manager {
             _platform: record_native::MfPlatform::new()?,
         });
 
+        let unit = capture.global::<crate::Theme>().get_unit();
+        m.bar.global::<crate::Theme>().set_unit(unit);
+        m.menu.global::<crate::Theme>().set_unit(unit);
+
         let weak = Rc::downgrade(&m);
         m.bar.on_action(move |action| {
             if let Some(m) = weak.upgrade()

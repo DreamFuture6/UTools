@@ -130,6 +130,8 @@ pub fn open(
     clipboard: Rc<RefCell<arboard::Clipboard>>,
 ) -> Result<()> {
     let ui = crate::settings::themed(OcrWindow::new()?);
+    ui.global::<crate::Theme>()
+        .set_unit(capture.global::<crate::Theme>().get_unit());
     let capture = capture.window();
     let scale = capture.scale_factor();
     let mut origin = capture.position();
@@ -327,7 +329,7 @@ mod tests {
     #[test]
     fn recognize_with_cached_engine() -> Result<()> {
         let engine = load(std::path::Path::new("assets/ocr"), 2)?;
-        let image = xcap::image::open("assets/settings.png")?.into_rgba8();
+        let image = xcap::image::open("assets/ocr-result.png")?.into_rgba8();
         let first = recognize(image.clone(), &engine)?;
         assert!(first.iter().any(|(text, ..)| text.contains("UTools")));
         assert_eq!(recognize(image, &engine)?.len(), first.len());

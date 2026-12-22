@@ -109,7 +109,8 @@ fn background<T: Send + 'static>(
                 Ok(data) => done(data),
                 Err(e) if manual => {
                     progress(-1);
-                    prompt(None::<&Settings>, "更新失败", &e, "", true, || {});
+                    let ui = SETTINGS.with_borrow(slint::Weak::upgrade);
+                    prompt(ui.as_ref(), "更新失败", &e, "", true, || {});
                 }
                 _ => {}
             }

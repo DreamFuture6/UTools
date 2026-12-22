@@ -28,12 +28,14 @@ pub(super) struct Manager {
 impl Recorder {
     pub async fn open_audio(self: &Rc<Self>) -> Result<()> {
         if let Some(m) = self.audio.borrow().as_ref() {
+            m.ui.window().set_minimized(false);
             focus_window(m.ui.window());
             return Ok(());
         }
         let ui = crate::settings::themed(AudioRecorder::new()?);
         let window = ui.window().winit_window().await?;
         prepare_tool_window(&window);
+        crate::utils::exclude_global_mouse(crate::utils::win32_handle(&window)?);
         center_window(ui.window(), &window);
         let weak = ui.as_weak();
         ui.on_resize(move |width, height| {

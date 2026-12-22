@@ -1,7 +1,5 @@
 const BORDER: f32 = 3.0;
 const GAP: f32 = 8.0;
-const TOOLBAR_HEIGHT: f32 = 40.0;
-const TOOLBAR_SPACE: f32 = TOOLBAR_HEIGHT + GAP;
 
 use crate::scroll_native::{Source, configure_window};
 use crate::utils::{
@@ -62,6 +60,7 @@ struct Session {
 #[derive(Clone, Copy)]
 struct Layout {
     bar: [f32; 2],
+    side: bool,
     preview: [f32; 3],
 }
 
@@ -163,9 +162,13 @@ impl Manager {
             y1 as f32 / screen.1 as f32 * sh,
         ];
 
-        // 判断选区上方和下方是否有足够的工具栏空间
+        // 本次采集期间固定工具栏尺寸，避免调整设置时遮住采集区域。
+        let unit = capture.global::<crate::Theme>().get_unit();
+        self.bar.global::<crate::Theme>().set_unit(unit);
+        self.menu.global::<crate::Theme>().set_unit(unit);
+        let bar_space = self.bar.global::<crate::Theme>().get_toolbar_height() + GAP;
         let vertical_space = area[1].max(sh - area[3]) - BORDER;
-        let available_width = if vertical_space >= TOOLBAR_SPACE {
+        let available_width = if vertical_space >= bar_space {
             sw
         } else {
             // 全高度选区：使用左右两侧较宽的一侧
@@ -177,7 +180,7 @@ impl Manager {
         };
 
         self.bar.set_available_width(available_width);
-        let layout = place(sw, sh, area, self.bar.get_content_width())?;
+        let layout = place(sw, sh, area, self.bar.get_content_width(), bar_space)?;
 
         self.overlay
             .window()
@@ -213,6 +216,7 @@ impl Manager {
         // 用未标注的冻结原图作为拼接基准，避免窗口切换动画混入首帧。
         let first = crop_image(original, crop);
         let level = capture.get_scroll_level() as u8;
+        let fps = capture.get_scroll_preview_fps() as u8;
         let result = (|| -> Result<()> {
             capture.hide()?;
             self.show_windows()?;
@@ -220,7 +224,15 @@ impl Manager {
             std::thread::Builder::new()
                 .name("scroll-capture".into())
                 .spawn(move || {
-                    worker(id, screen, crop, first, (level, limit), commands, replies);
+                    worker(
+                        id,
+                        screen,
+                        crop,
+                        first,
+                        (level, limit, fps),
+                        commands,
+                        replies,
+                    );
                 })?;
 
             Ok(())
@@ -286,33 +298,35 @@ impl Manager {
         let sw = self.overlay.window().size().width as f32 / s.scale;
         let sh = self.overlay.window().size().height as f32 / s.scale;
 
-        let mx = if s.area[1] - BORDER < TOOLBAR_SPACE && sh - s.area[3] - BORDER < TOOLBAR_SPACE {
+        self.menu.set_model(self.bar.get_directions());
+        let width = self.menu.get_menu_width();
+        let height = self.menu.get_content_height();
+        let mx = if s.layout.side {
             // 侧面工具栏布局
             if bx >= s.area[2] {
-                (bx + x).clamp(s.area[2] + 8., sw - 118.) // 右侧
+                (bx + x).clamp(s.area[2] + GAP, sw - width - GAP)
             } else {
-                (bx + x).clamp(8., s.area[0] - 118.) // 左侧
+                (bx + x).clamp(GAP, s.area[0] - width - GAP)
             }
         } else {
-            (bx + x).clamp(0., (sw - 110.).max(0.)) // 原有工具栏布局
+            (bx + x).clamp(0., (sw - width).max(0.))
         };
 
         let clear = |my: f32| {
             my >= 0.
-                && my + 64. <= sh
-                && (mx + 110. <= s.area[0]
+                && my + height <= sh
+                && (mx + width <= s.area[0]
                     || mx >= s.area[2]
-                    || my + 64. <= s.area[1]
+                    || my + height <= s.area[1]
                     || my >= s.area[3])
         };
 
         // 向下或向上展开；不足时放入预留的工具栏外部区域
-        let my = [by + y + 4., by - 68., by, sh - 64., 0.]
+        let my = [by + y + 4., by - height - 4., by, sh - height, 0.]
             .into_iter()
             .find(|v| clear(*v))
             .ok_or("没有可用的下拉菜单位置")?;
 
-        self.menu.set_model(self.bar.get_directions());
         self.menu
             .set_current_index(self.bar.get_horizontal() as i32);
 
@@ -522,8 +536,19 @@ impl Manager {
     }
 }
 
+#[test]
+fn scaled_toolbar_stays_outside_capture() -> Result<()> {
+    let area = [100., 60., 700., 580.];
+    let normal = place(1000., 600., area, 240., 48.)?;
+    assert!(!normal.side && normal.bar[1] + 40. < area[1]);
+    let large = place(1000., 600., area, 240., 68.)?;
+    assert!(large.side && large.bar[0] > area[2]);
+    assert!(large.bar[1] + 60. < area[3] + BORDER - large.preview[2]);
+    Ok(())
+}
+
 // 所有坐标均为当前显示器内部的逻辑坐标
-fn place(sw: f32, sh: f32, area: [f32; 4], width: f32) -> Result<Layout> {
+fn place(sw: f32, sh: f32, area: [f32; 4], width: f32, bar_space: f32) -> Result<Layout> {
     let [left, top, right, bottom] = area;
     let left = left - BORDER;
     let top = top - BORDER;
@@ -531,7 +556,7 @@ fn place(sw: f32, sh: f32, area: [f32; 4], width: f32) -> Result<Layout> {
     let bottom = bottom + BORDER;
 
     // 选区上下均无法容纳工具栏时，改为侧面布局
-    if sh - bottom < TOOLBAR_SPACE && top < TOOLBAR_SPACE {
+    if sh - bottom < bar_space && top < bar_space {
         let right_space = sw - right;
         let left_space = left;
 
@@ -543,7 +568,7 @@ fn place(sw: f32, sh: f32, area: [f32; 4], width: f32) -> Result<Layout> {
         }
 
         let preview_width = side_width.min(200.);
-        let preview_height = (bottom - 56.).min(600.);
+        let preview_height = (bottom - bar_space - GAP).min(600.);
 
         if preview_height < 72. {
             return Err("屏幕高度不足以显示长截图预览".into());
@@ -563,6 +588,7 @@ fn place(sw: f32, sh: f32, area: [f32; 4], width: f32) -> Result<Layout> {
 
         return Ok(Layout {
             bar: [bx, 8.],
+            side: true,
             preview: [px, preview_width, preview_height],
         });
     }
@@ -571,12 +597,10 @@ fn place(sw: f32, sh: f32, area: [f32; 4], width: f32) -> Result<Layout> {
         return Err("屏幕宽度不足以显示工具栏".into());
     }
 
-    let by = if bottom + TOOLBAR_SPACE <= sh {
+    let by = if bottom + bar_space <= sh {
         bottom + GAP
-    } else if top >= TOOLBAR_SPACE {
-        top - TOOLBAR_SPACE
     } else {
-        return Err("请在选区上方或下方留出约 86px 的工具栏空间".into());
+        top - bar_space
     };
 
     let (px, pw) = if sw - right - 16. >= 72. {
@@ -595,6 +619,7 @@ fn place(sw: f32, sh: f32, area: [f32; 4], width: f32) -> Result<Layout> {
 
     Ok(Layout {
         bar: [(right - width).clamp(0., sw - width), by],
+        side: false,
         preview: [px, pw, ph],
     })
 }
@@ -620,7 +645,7 @@ fn worker(
     screen: (u32, u32),
     crop: [u32; 4],
     first: RgbaImage,
-    (level, limit): (u8, u32),
+    (level, limit, fps): (u8, u32, u8),
     commands: Receiver<Command>,
     replies: SyncSender<Reply>,
 ) {
@@ -644,7 +669,9 @@ fn worker(
     let _ = replies.send(Reply::View(view(&mut engine, horizontal, running, matched)));
 
     let interval = Duration::from_millis(ms);
-    let mut deadline = Instant::now() + Duration::from_millis(150);
+    let start = Instant::now();
+    let mut deadline = start + Duration::from_millis(150);
+    let mut preview_tick = 0;
 
     loop {
         let wait = if running {
@@ -654,6 +681,7 @@ fn worker(
         };
         let command = commands.recv_timeout(wait);
         let started = Instant::now();
+        let was_matched = matched;
 
         // 暂停时保留最后的匹配位置。切换方向先清空预览，下一周期再采集。
         let sample_now = match command {
@@ -716,6 +744,12 @@ fn worker(
 
         // 处理时间计入采集周期，导出前先通知界面已暂停。
         deadline = started + interval;
+        // 按固定时间段合并预览，保留未绘制的变化。操作指令及匹配状态变化立即反馈。
+        let tick = (started - start).as_millis() * u128::from(fps) / 1000;
+        if command.is_err() && running && matched == was_matched && tick == preview_tick {
+            continue;
+        }
+        preview_tick = tick;
         let state = view(&mut engine, horizontal, running, matched);
         if replies.send(Reply::View(state)).is_err() {
             break;
