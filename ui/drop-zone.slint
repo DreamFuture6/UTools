@@ -34,21 +34,22 @@ component Glyph inherits Path {
 }
 
 export component DropZone inherits Window {
-    title: "UTools 拖拽区";
+    title: "桌雀拖拽区";
     no-frame: true;
     always-on-top: true;
     background: transparent;
     in property <int> rows: 3;
     in property <int> columns: 3;
-    in property <length> cell: 94px;
-    width: max(184px, root.columns * root.cell + 24px);
-    height: root.rows * root.cell + 92px;
+    in property <length> cell: 94 * Theme.unit;
+    width: max(184 * Theme.unit, root.columns * root.cell + 24 * Theme.unit);
+    height: root.rows * root.cell + 92 * Theme.unit;
+    property <length> header-height: 40 * Theme.unit;
     property <length> inset: (root.width - root.columns * root.cell) / 2;
     in property <[ZoneItem]> items;
     in property <int> count;
-    property <length> tile: root.cell - 24px;
+    property <length> tile: root.cell - 24 * Theme.unit;
     property <length> tile-radius: root.tile * 0.2;
-    property <length> tile-top: 3px;
+    property <length> tile-top: 3 * Theme.unit;
     in-out property <int> external: -1;
     in-out property <int> outgoing: -1;
     in-out property <int> drag-index: -1;
@@ -59,8 +60,8 @@ export component DropZone inherits Window {
         let i = root.moving ? root.slot(root.drag-x, root.drag-y) : root.external;
         return i == root.drag-index ? -1 : i;
     }
-    property <bool> deleting: root.moving && root.drag-y >= root.height - 45px &&
-        root.drag-y <= root.height - 9px && root.drag-x >= 12px && root.drag-x <= root.width - 12px;
+    property <bool> deleting: root.moving && root.drag-y >= root.height - 45 * Theme.unit &&
+        root.drag-y <= root.height - 9 * Theme.unit && root.drag-x >= 12 * Theme.unit && root.drag-x <= root.width - 12 * Theme.unit;
     property <float> column: (root.drag-x - root.inset) / root.cell;
     property <float> fraction: 0.5 + (root.column - floor(root.column) - 0.5) * root.cell / root.tile;
     property <int> side: !root.moving || root.target < 0 || root.items[root.target].icon == 0 ? 0 :
@@ -83,12 +84,12 @@ export component DropZone inherits Window {
 
     pure function slot(x: length, y: length) -> int {
         let col = floor((x - root.inset) / root.cell);
-        let row = floor((y - 40px) / root.cell);
+        let row = floor((y - root.header-height) / root.cell);
         if col < 0 || col >= root.columns || row < 0 || row >= root.rows { return -1; }
         // 只命中图标方块的圆角矩形，排除留白和下方的说明文字。
         let radius = root.tile-radius;
         let dx = abs(x - root.inset - (col + 0.5) * root.cell);
-        let dy = abs(y - 40px - row * root.cell - root.tile-top - root.tile / 2);
+        let dy = abs(y - root.header-height - row * root.cell - root.tile-top - root.tile / 2);
         let u = max(0px, dx - root.tile / 2 + radius) / radius;
         let v = max(0px, dy - root.tile / 2 + radius) / radius;
         return u * u + v * v <= 1 ? row * root.columns + col : -1;
@@ -134,10 +135,10 @@ export component DropZone inherits Window {
         }
         HorizontalLayout {
             y: 0px;
-            height: 40px;
-            padding-left: 16px;
-            padding-right: 10px;
-            spacing: 8px;
+            height: root.header-height;
+            padding-left: 16 * Theme.unit;
+            padding-right: 10 * Theme.unit;
+            spacing: 8 * Theme.unit;
             cross-axis-alignment: center;
             Label {
                 text: root.current < 0 ? "拖拽区" : root.editing ? "编辑文本" : "文件组";
@@ -146,13 +147,13 @@ export component DropZone inherits Window {
             if root.current < 0: Hint { text: root.count + " / " + root.items.length; }
             Rectangle { }
             Rectangle {
-                width: 26px;
-                height: 26px;
+                width: 26 * Theme.unit;
+                height: 26 * Theme.unit;
                 border-radius: 6px;
                 background: close.has-hover ? Theme.button-hover : transparent;
                 Path {
-                    width: 12px;
-                    height: 12px;
+                    width: 12 * Theme.unit;
+                    height: 12 * Theme.unit;
                     commands: "M0 0L12 12 M12 0L0 12";
                     stroke-width: 1.5px;
                     stroke: Theme.muted;
@@ -163,8 +164,8 @@ export component DropZone inherits Window {
         TouchArea {
             x: 0px;
             y: 0px;
-            width: root.width - 38px;
-            height: 40px;
+            width: root.width - 38 * Theme.unit;
+            height: root.header-height;
             pointer-event(e) => {
                 if e.button == PointerEventButton.left && e.kind == PointerEventKind.down { root.move-window(); }
             }
@@ -176,7 +177,7 @@ export component DropZone inherits Window {
 
             for item[i] in root.items: Rectangle {
                 x: root.inset + mod(i, root.columns) * root.cell;
-                y: 40px + floor(i / root.columns) * root.cell;
+                y: root.header-height + floor(i / root.columns) * root.cell;
                 width: root.cell;
                 height: root.cell;
                 property <bool> active: root.target == i && root.side == 0;
@@ -201,17 +202,17 @@ export component DropZone inherits Window {
                 }
                 if self.marker != 0: Rectangle {
                     x: parent.marker < 0 ? 0px : parent.width - self.width;
-                    height: parent.height - 12px;
-                    width: 3px;
+                    height: parent.height - 12 * Theme.unit;
+                    width: 3 * Theme.unit;
                     border-radius: 1.5px;
                     background: Theme.accent;
                 }
                 Label {
-                    y: parent.height - 20px;
-                    width: parent.width - 4px;
-                    height: 18px;
+                    y: parent.height - 20 * Theme.unit;
+                    width: parent.width - 4 * Theme.unit;
+                    height: 18 * Theme.unit;
                     text: item.caption;
-                    font-size: 12px;
+                    font-size: 12 * Theme.unit;
                     horizontal-alignment: center;
                     overflow: elide;
                 }
@@ -219,9 +220,9 @@ export component DropZone inherits Window {
                 if root.drag-index == i: Rectangle { background: Theme.background.with-alpha(0.62); }
             }
             trash := Rectangle {
-                y: root.height - 45px;
-                height: 36px;
-                width: root.width - 24px;
+                y: root.height - 45 * Theme.unit;
+                height: 36 * Theme.unit;
+                width: root.width - 24 * Theme.unit;
                 border-radius: 8px;
                 property <bool> clearing: clear-area.pressed && root.count > 0 &&
                     clear-area.mouse-x >= 0px && clear-area.mouse-x < self.width &&
@@ -241,11 +242,11 @@ export component DropZone inherits Window {
                 }
                 HorizontalLayout {
                     alignment: center;
-                    spacing: 6px;
+                    spacing: 6 * Theme.unit;
                     cross-axis-alignment: center;
                     if root.count > 0: Path {
-                        width: 15px;
-                        height: 15px;
+                        width: 15 * Theme.unit;
+                        height: 15 * Theme.unit;
                         commands: "M3 6H21 M9 6V3H15V6 M5 6L6 21H18L19 6 M10 10V17 M14 10V17";
                         stroke-width: 1.3px;
                         stroke: trash.ink;
@@ -263,8 +264,8 @@ export component DropZone inherits Window {
             }
             area := TouchArea {
                 z: -1;
-                y: 40px;
-                height: root.height - 40px;
+                y: root.header-height;
+                height: root.height - root.header-height;
                 mouse-cursor: root.moving ? MouseCursor.move : parent.occupied ? MouseCursor.pointer : MouseCursor.default;
                 pointer-event(e) => {
                     if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
@@ -293,23 +294,24 @@ export component DropZone inherits Window {
             if root.moving: Glyph {
                 x: root.drag-x - self.width / 2;
                 y: root.drag-y - self.height / 2;
-                width: clamp(root.cell * 0.55, 36px, 48px);
+                width: clamp(root.cell * 0.55, 36 * Theme.unit, 48 * Theme.unit);
                 height: self.width;
                 icon: root.items[root.drag-index].icon;
             }
         }
         if root.current >= 0: VerticalLayout {
-            y: 40px;
-            height: root.height - 40px;
-            padding: 10px;
-            spacing: 8px;
+            y: root.header-height;
+            height: root.height - root.header-height;
+            padding: 10 * Theme.unit;
+            spacing: 8 * Theme.unit;
             if root.editing: TextEdit {
+                font-size: 1rem * (Theme.unit / 1px);
                 text <=> root.draft;
                 init => { self.focus(); }
             }
             if !root.editing: ListView {
                 for name[i] in root.members: Rectangle {
-                    height: 32px;
+                    height: 32 * Theme.unit;
                     background: link.has-hover ? Theme.button-hover : transparent;
                     Label { width: 100%; text: name; overflow: elide; }
                     link := ClickArea { clicked => { root.open(root.current, i); } }
@@ -317,14 +319,14 @@ export component DropZone inherits Window {
             }
             HorizontalLayout {
                 alignment: end;
-                spacing: 6px;
+                spacing: 6 * Theme.unit;
                 ActionButton {
-                    width: 74px;
+                    width: 74 * Theme.unit;
                     text: root.editing ? "取消" : "返回";
                     clicked => { root.current = -1; }
                 }
                 if root.editing: ActionButton {
-                    width: 74px;
+                    width: 74 * Theme.unit;
                     text: "保存";
                     primary: true;
                     clicked => { root.save(root.current, root.draft); root.current = -1; }

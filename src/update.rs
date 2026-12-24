@@ -1,4 +1,9 @@
-use crate::{Result, Settings, http::get, settings::prompt, utils::notify};
+use crate::{
+    Result, Settings,
+    http::{GITHUB_REPO, get},
+    settings::prompt,
+    utils::notify,
+};
 use slint::ComponentHandle;
 use std::{
     cell::{Cell, RefCell},
@@ -9,7 +14,8 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
-const REPO: &str = "/DreamFuture6/UTools";
+const APP_NAME: &str = env!("CARGO_PKG_NAME");
+
 thread_local! {
     static BUSY: Cell<bool> = const { Cell::new(false) };
     static PROGRESS: Cell<i32> = const { Cell::new(-1) };
@@ -46,7 +52,7 @@ fn release() -> Result<String> {
     let mut data = Vec::new();
     get(
         "github.com",
-        &format!("{REPO}/releases.atom"),
+        &format!("{GITHUB_REPO}/releases.atom"),
         2 << 20,
         |chunk, _, _| {
             data.extend_from_slice(chunk);
@@ -67,7 +73,7 @@ fn download(tag: &str) -> Result<NamedTempFile> {
     use std::io::{Read, Seek};
     let exe = std::env::current_exe()?;
     let mut file = NamedTempFile::new_in(exe.parent().unwrap())?;
-    let path = format!("{REPO}/releases/download/{tag}/UTools.exe");
+    let path = format!("{GITHUB_REPO}/releases/download/{tag}/{APP_NAME}.exe");
     let mut last = 0;
     get("github.com", &path, 128 << 20, |data, received, total| {
         file.write_all(data)?;
@@ -97,7 +103,7 @@ fn background<T: Send + 'static>(
 ) {
     if BUSY.with(|b| b.replace(true)) {
         if manual {
-            notify("UTools", "正在检查或下载更新");
+            notify(APP_NAME, "正在检查或下载更新");
         }
         return;
     }
@@ -109,7 +115,8 @@ fn background<T: Send + 'static>(
                 Ok(data) => done(data),
                 Err(e) if manual => {
                     progress(-1);
-                    prompt(None::<&Settings>, "更新失败", &e, "", true, || {});
+                    let ui = SETTINGS.with_borrow(slint::Weak::upgrade);
+                    prompt(ui.as_ref(), "更新失败", &e, "", true, || {});
                 }
                 _ => {}
             }
@@ -138,7 +145,7 @@ pub fn bind(ui: &Settings) {
         prompt(
             ui.as_ref(),
             "确认更新",
-            &format!("更新至 UTools {tag}？下载完成后程序将自动重启，请先保存当前工作。"),
+            &format!("更新至 {APP_NAME} {tag}？下载完成后程序将自动重启，请先保存当前工作。"),
             "确认更新",
             false,
             move || {
@@ -167,7 +174,7 @@ fn report(manual: bool, tag: String) {
         if let Some(ui) = &ui {
             ui.set_update_version(tag.as_str().into());
         }
-        let message = format!("UTools {tag} 已发布，可在「配置 → 关于」中点击「立即更新」。");
+        let message = format!("{APP_NAME} {tag} 已发布，可在「配置 → 关于」中点击「立即更新」。");
         AVAILABLE.with_borrow_mut(|v| *v = tag);
         if manual {
             prompt(ui.as_ref(), "发现新版本", &message, "", false, || {});
@@ -201,7 +208,7 @@ pub fn init() {
         }
         notify(
             "更新完成",
-            concat!("已更新至 UTools v", env!("CARGO_PKG_VERSION")),
+            &format!("已更新至 {APP_NAME} v{}", env!("CARGO_PKG_VERSION")),
         );
     } else {
         check(false);
@@ -240,10 +247,6 @@ pub fn restart() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn release_selection() {
-    let feed = "<entry><id>repo/v4.1.2</id></entry><entry><id>repo/v4.1.10</id></entry><entry><id>repo/bad</id></entry>";
-    assert_eq!(latest(feed).unwrap(), "v4.1.10");
-    assert!(version("v0.1.1") < version("0.1.2"));
-    assert!(latest("<feed/>").is_err());
-}
+#[cfg(test)]
+#[path = "update/tests/update.rs"]
+mod tests;

@@ -1,5 +1,5 @@
-//! 增强权限模式只接管输入。主进程可同步配置、暂停热键和返回执行结果，不能下发指令。
-use super::{Bindings, Config, Manager, SHORTCUTS};
+//! 增强权限进程接管输入和 KVM 会话。管道只接受预定义操作，不接受键鼠事件或任意命令。
+use super::{Bindings, Config, Manager, SHORTCUTS, kvm};
 use crate::{
     AppTray, Result, Theme,
     mouse::native::{self, Host, Input, Listener},
@@ -8,7 +8,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use slint::ComponentHandle;
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{HashMap, VecDeque},
     env,
     io::{self, BufReader, PipeReader, PipeWriter, Write},
@@ -30,6 +30,9 @@ use windows_sys::{
 
 #[derive(Serialize, Deserialize)]
 enum Control {
+    Kvm(kvm::Command),
+    ScreenLock(bool),
+    Selecting(bool),
     Refresh { color: u32, keys: Option<bool> },
     Suspend,
     Completed(bool),
@@ -37,6 +40,7 @@ enum Control {
 
 #[derive(Serialize, Deserialize)]
 enum Reply {
+    Kvm(kvm::State),
     Keys(Vec<bool>),
     Builtin(usize),
     Zone,
@@ -52,6 +56,48 @@ fn receive<T: serde::de::DeserializeOwned>(pipe: PipeReader) -> impl Iterator<It
     serde_json::Deserializer::from_reader(BufReader::new(pipe))
         .into_iter()
         .map_while(std::result::Result::ok)
+}
+
+// 截图和 OCR 的生命周期有交叠。第一层在异步取图前暂停手势，最后一层退出时恢复。
+thread_local! {
+    static SELECTIONS: Cell<usize> = const { Cell::new(0) };
+}
+
+pub(crate) struct Selection {
+    _lock: Option<kvm::ScreenLock>,
+}
+
+impl Selection {
+    pub(crate) fn begin() -> Self {
+        if SELECTIONS.replace(SELECTIONS.get() + 1) == 0 {
+            Self::relay(true);
+        }
+        Self {
+            _lock: kvm::ScreenLock::acquire(),
+        }
+    }
+
+    pub(crate) fn active() -> bool {
+        SELECTIONS.get() != 0
+    }
+
+    fn relay(active: bool) {
+        if let Some(m) = super::OWNER.with_borrow(std::rc::Weak::upgrade) {
+            if let Some(h) = m.helper.borrow().as_ref() {
+                let _ = send(h.control.as_ref().unwrap(), Control::Selecting(active));
+            } else if let Some(listener) = m.listener.borrow().as_ref() {
+                listener.selecting(active);
+            }
+        }
+    }
+}
+
+impl Drop for Selection {
+    fn drop(&mut self) {
+        if SELECTIONS.replace(SELECTIONS.get() - 1) == 1 {
+            Self::relay(false);
+        }
+    }
 }
 
 pub(super) struct Helper {
@@ -96,6 +142,14 @@ impl Helper {
         thread::Builder::new().spawn(move || {
             for reply in receive(events) {
                 match reply {
+                    Reply::Kvm(state) => {
+                        let active = channel.clone();
+                        let _ = tray.upgrade_in_event_loop(move |_| {
+                            if active.strong_count() != 0 {
+                                kvm::apply_state(state);
+                            }
+                        });
+                    }
                     Reply::Keys(v) => {
                         if tx.send(v).is_err() {
                             break;
@@ -126,6 +180,9 @@ impl Helper {
             });
         })?;
         helper.request(Control::Suspend)?;
+        if Selection::active() {
+            send(helper.control.as_ref().unwrap(), Control::Selecting(true))?;
+        }
         // 确认辅助进程已复制两个管道端点，再释放本地副本。
         drop((input, output));
         Ok(helper)
@@ -134,6 +191,10 @@ impl Helper {
     fn request(&self, control: Control) -> Result<Vec<bool>> {
         send(self.control.as_ref().unwrap(), control)?;
         Ok(self.feedback.recv_timeout(Duration::from_secs(3))?)
+    }
+
+    pub(super) fn screen_lock(&self, locked: bool) {
+        let _ = send(self.control.as_ref().unwrap(), Control::ScreenLock(locked));
     }
 }
 
@@ -148,7 +209,24 @@ impl Drop for Helper {
 }
 
 impl Manager {
+    pub(super) fn send_kvm(&self, cmd: kvm::Command) -> Result<()> {
+        if !self.config.borrow().admin {
+            return Err("请先开启增强权限兼容".into());
+        }
+        let helper = self.helper.borrow();
+        let pipe = helper
+            .as_ref()
+            .and_then(|h| h.control.as_ref())
+            .ok_or("增强权限进程未启动")?;
+        send(pipe, Control::Kvm(cmd))
+    }
+
     pub(crate) fn stop_input(&self) {
+        kvm::RECEIVING.set(false);
+        let session = self.kvm.take();
+        if let Some(s) = session {
+            s.close();
+        }
         self.helper.borrow_mut().take();
         self.listener.borrow_mut().take();
         self.keys.borrow_mut().suspend();
@@ -223,10 +301,10 @@ impl Output {
         &self,
         monitor: isize,
         row: Vec<String>,
-        more: bool,
+        wait: bool,
         resume: impl FnOnce() + 'static,
     ) {
-        if send(&self.0, Reply::Command(monitor, row, more)).is_ok() && more {
+        if send(&self.0, Reply::Command(monitor, row, wait)).is_ok() && wait {
             // 组合动作按顺序执行，主程序打开失败时不继续发送按键。
             PENDING.with_borrow_mut(|q| q.push_back(Box::new(resume)));
         }
@@ -299,12 +377,18 @@ pub fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
     }
     let host = Host::Helper(out.clone());
     let mut keys = Bindings::new()?;
-    let mut listener = None;
-    let mut hotkeys = Vec::new();
+    let mut listener: Option<Listener> = None;
+    let mut current: Option<Config> = None;
     let id = unsafe { GetCurrentThreadId() };
+    let mut kvm = None;
+    let mut _app_lock = None;
+    let mut suspended = false;
+    let mut registered = None;
+    let path = exe.with_file_name("settings.json");
     enum Event {
         Control(Control),
         Mouse(Input),
+        Kvm(kvm::State),
     }
     let (tx, rx) = mpsc::channel();
     let post = move |event| {
@@ -314,6 +398,8 @@ pub fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
             }
         }
     };
+    let report = post.clone();
+    let report = move |state| report(Event::Kvm(state));
     let enqueue = post.clone();
     thread::Builder::new().spawn(move || {
         for cmd in receive(control) {
@@ -327,10 +413,33 @@ pub fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
     let mut msg = MSG::default();
     while unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } > 0 {
         match msg.message {
+            KVM_ACTIVE if msg.hwnd.is_null() => {
+                suspended = msg.wParam != 0;
+                if suspended {
+                    keys.suspend();
+                } else if let (Some(local), Some(config)) = (registered, current.as_ref()) {
+                    keys.register(config, local);
+                }
+            }
             WM_APP if msg.hwnd.is_null() => match rx.try_recv() {
+                Ok(Event::Kvm(state)) => {
+                    kvm::RECEIVING.set(state.receiving);
+                    send(&out.0, Reply::Kvm(state))?;
+                }
                 Ok(Event::Mouse(event)) => host.handle(event),
                 Ok(Event::Control(cmd)) => {
                     match cmd {
+                        Control::Selecting(active) => {
+                            SELECTIONS.set(usize::from(active));
+                            if let Some(listener) = &listener {
+                                listener.selecting(active);
+                            }
+                            continue;
+                        }
+                        Control::ScreenLock(locked) => {
+                            _app_lock = locked.then(kvm::ScreenLock::acquire).flatten();
+                            continue;
+                        }
                         Control::Completed(ok) => {
                             if let Some(resume) = PENDING.with_borrow_mut(|q| q.pop_front())
                                 && ok
@@ -339,14 +448,34 @@ pub fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
                             }
                             continue;
                         }
-                        Control::Suspend => keys.suspend(),
+                        Control::Kvm(cmd) => {
+                            if kvm.is_none() {
+                                if matches!(cmd, kvm::Command::Closed) {
+                                    continue;
+                                }
+                                let Some(config) = &current else { continue };
+                                kvm = Some(kvm::Worker::start(id, config.clone(), report.clone())?);
+                            }
+                            kvm::post(cmd)?;
+                            continue;
+                        }
+                        Control::Suspend => {
+                            registered = None;
+                            keys.suspend();
+                        }
                         Control::Refresh {
                             color,
                             keys: register,
                         } => {
-                            let config = Config::read(&exe.with_file_name("settings.json"))?;
+                            let config = Config::read(&path)?;
                             if !config.admin {
-                                return Ok(());
+                                break;
+                            }
+                            if current.is_none()
+                                && super::data::Data::load()
+                                    .is_ok_and(|d| !d.kvm.sender && d.kvm.enabled)
+                            {
+                                kvm = Some(kvm::Worker::start(id, config.clone(), report.clone())?);
                             }
                             native::set_color(color);
                             let enqueue = post.clone();
@@ -354,9 +483,15 @@ pub fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
                                 enqueue(Event::Mouse(e))
                             })?;
                             if let Some(local) = register {
-                                keys.register(&config, local);
-                                hotkeys = config.hotkeys;
+                                registered = Some(local);
+                                if !suspended {
+                                    keys.register(&config, local);
+                                } else {
+                                    keys.conflicts
+                                        .resize(SHORTCUTS.len() + config.hotkeys.len(), false);
+                                }
                             }
+                            current = Some(config);
                         }
                     }
                     send(&out.0, Reply::Keys(keys.conflicts.clone()))?;
@@ -367,7 +502,10 @@ pub fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
                 if let Some(i) = keys.index(msg.wParam as u32) {
                     if i < SHORTCUTS.len() {
                         send(&out.0, Reply::Builtin(i))?;
-                    } else if let Some(action) = hotkeys.get(i - SHORTCUTS.len()) {
+                    } else if let Some(action) = current
+                        .as_ref()
+                        .and_then(|c| c.hotkeys.get(i - SHORTCUTS.len()))
+                    {
                         native::hotkey(host.clone(), action.clone());
                     }
                 }
@@ -388,3 +526,9 @@ pub fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
     }
     Ok(())
 }
+
+pub(super) const KVM_ACTIVE: u32 = WM_APP + 12;
+
+#[cfg(test)]
+#[path = "tests/input.rs"]
+mod tests;

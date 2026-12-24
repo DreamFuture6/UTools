@@ -12,6 +12,8 @@ import {
     SettingRow,
 } from "settings-controls.slint";
 import { MousePanel, MouseSettings, Tabs, ActionList } from "mouse.slint";
+import { KvmPanel } from "kvm.slint";
+export { Kvm, KvmBar, KvmEdge, KvmTile, KvmDevice } from "kvm.slint";
 export {
     MouseSettings,
     GestureIcon,
@@ -23,23 +25,29 @@ export {
     GesturePrefs,
 } from "mouse.slint";
 import { Theme } from "theme.slint";
+import { ToolCheckBox } from "controls.slint";
 
 export component Prompt inherits Window {
+    default-font-size: Theme.control-font-size;
+    icon: @image-url("../assets/icon.png");
     in property <string> message;
     in property <string> heading;
     title: root.heading;
     in property <string> accept-label;
     in property <bool> warning;
+    in property <[bool]> available;
+    in-out property <[bool]> selected;
+    property <bool> can-accept: selected.length == 0 || selected[0] || selected[1] || selected[2] || selected[3];
     callback accepted();
-    width: 428px;
-    height: content.preferred-height + 36px;
+    width: 428 * Theme.unit;
+    height: content.preferred-height + 36 * Theme.unit;
     no-frame: true;
     always-on-top: true;
     background: transparent;
     forward-focus: keys;
 
     function accept-choice() {
-        if root.close() { root.accepted(); }
+        if root.can-accept && root.close() { root.accepted(); }
     }
 
     keys := FocusScope {
@@ -53,29 +61,29 @@ export component Prompt inherits Window {
     Rectangle {
         border-width: 1px;
         border-color: Theme.foreground.with-alpha(0.32);
-        border-radius: 12px;
+        border-radius: 12 * Theme.unit;
         background: Theme.background;
         drop-shadow-color: Theme.shadow;
-        drop-shadow-blur: 16px;
-        drop-shadow-offset-y: 3px;
-        x: 18px;
-        y: 18px;
-        width: root.width - 36px;
-        height: root.height - 36px;
+        drop-shadow-blur: 16 * Theme.unit;
+        drop-shadow-offset-y: 3 * Theme.unit;
+        x: 18 * Theme.unit;
+        y: 18 * Theme.unit;
+        width: root.width - 36 * Theme.unit;
+        height: root.height - 36 * Theme.unit;
     }
 
     content := VerticalLayout {
-        x: 18px;
-        y: 18px;
-        width: root.width - 36px;
-        height: root.height - 36px;
-        padding: 22px;
-        spacing: 16px;
+        x: 18 * Theme.unit;
+        y: 18 * Theme.unit;
+        width: root.width - 36 * Theme.unit;
+        height: root.height - 36 * Theme.unit;
+        padding: 22 * Theme.unit;
+        spacing: 16 * Theme.unit;
 
         Label {
             text: root.title;
             color: root.warning ? Theme.danger : Theme.accent;
-            font-size: 17px;
+            font-size: 17 * Theme.unit;
             font-weight: 700;
         }
 
@@ -83,10 +91,19 @@ export component Prompt inherits Window {
             text: root.message;
             wrap: word-wrap;
         }
+        if root.available.length > 0: VerticalLayout {
+            for name[i] in ["软件快捷键", "全局鼠标", "全局热键", "软件配置"]: VerticalLayout {
+                if root.available[i]: ToolCheckBox {
+                    text: name;
+                    checked: root.selected[i];
+                    changed checked => { root.selected[i] = self.checked; }
+                }
+            }
+        }
 
         HorizontalLayout {
             alignment: end;
-            spacing: 10px;
+            spacing: 10 * Theme.unit;
             if root.accept-label != "": ActionButton {
                 text: "取消";
                 clicked => { root.close(); }
@@ -95,6 +112,7 @@ export component Prompt inherits Window {
                 text: root.accept-label == "" ? "确定" : root.accept-label;
                 primary: !root.warning;
                 danger: root.warning;
+                opacity: root.can-accept ? 1 : 0.45;
                 clicked => { root.accept-choice(); }
             }
         }
@@ -108,6 +126,7 @@ export { OcrWindow, OcrLine } from "ocr.slint";
 export { AppTray } from "tray.slint";
 export { DropZone, ZoneItem } from "drop-zone.slint";
 export { PinnedImage, PinHint } from "pin.slint";
+export { PinHistory, HistoryItem } from "history.slint";
 export { ScrollOverlay, ScrollToolbar } from "scroll.slint";
 export { RecordOverlay, RecordToolbar } from "record.slint";
 export { AudioRecorder } from "audio.slint";
@@ -116,27 +135,27 @@ component AppearanceCard inherits Rectangle {
     in property <int> mode;
     in property <string> text;
     callback selected <=> touch.clicked;
-    height: 116px;
+    height: 116 * Theme.unit;
     horizontal-stretch: 1;
-    preferred-width: 160px;
-    border-radius: 10px;
-    border-width: Theme.mode == root.mode ? 2px : 1px;
+    preferred-width: 160 * Theme.unit;
+    border-radius: 10 * Theme.unit;
+    border-width: Theme.mode == root.mode ? 2 * Theme.unit : 1px;
     border-color: Theme.mode == root.mode || touch.has-hover ? Theme.accent : Theme.divider;
     background: Theme.surface;
 
     VerticalLayout {
-        padding: 8px;
-        spacing: 5px;
+        padding: 8 * Theme.unit;
+        spacing: 5 * Theme.unit;
 
         Rectangle {
-            border-radius: 6px;
+            border-radius: 6 * Theme.unit;
             clip: true;
             background: Theme.accent.with-alpha(0.18);
 
             Rectangle {
-                width: 100px;
-                height: 54px;
-                border-radius: 5px;
+                width: 100 * Theme.unit;
+                height: 54 * Theme.unit;
+                border-radius: 5 * Theme.unit;
                 clip: true;
                 background: root.mode == 2 ? Theme.dark : Theme.light;
                 if root.mode == 0: Rectangle {
@@ -145,34 +164,34 @@ component AppearanceCard inherits Rectangle {
                 }
                 Rectangle {
                     x: 0;
-                    width: 28px;
+                    width: 28 * Theme.unit;
                     background: root.mode == 2 ? Theme.preview-dark-sidebar : Theme.preview-light-sidebar;
 
                     for i in 3: Rectangle {
-                        y: 11px + i * 11px;
-                        width: 17px;
-                        height: 5px;
-                        border-radius: 2px;
+                        y: (i + 1) * 11 * Theme.unit;
+                        width: 17 * Theme.unit;
+                        height: 5 * Theme.unit;
+                        border-radius: 2 * Theme.unit;
                         background: i == 0 ? Theme.accent : Theme.preview-line;
                     }
                 }
 
                 for i in 3: Rectangle {
                     x: parent.width * 0.36;
-                    y: 10px + i * 11px;
+                    y: (10 + i * 11) * Theme.unit;
                     width: parent.width * (i == 2 ? 0.32 : 0.54);
-                    height: 4px;
-                    border-radius: 2px;
+                    height: 4 * Theme.unit;
+                    border-radius: 2 * Theme.unit;
                     background: i == 0 ? Theme.accent : Theme.preview-line;
                 }
             }
         }
 
         Label {
-            height: 22px;
+            height: 22 * Theme.unit;
             text: root.text;
             horizontal-alignment: center;
-            font-size: 13px;
+            font-size: Theme.control-font-size;
             font-weight: Theme.mode == root.mode ? 600 : 400;
         }
     }
@@ -186,9 +205,9 @@ component ShortcutRow inherits HorizontalLayout {
     in property <bool> editing;
     in property <bool> conflict;
     callback edit <=> key.edit;
-    height: 40px;
+    height: 40 * Theme.unit;
     cross-axis-alignment: center;
-    spacing: 10px;
+    spacing: 10 * Theme.unit;
 
     Label {
         text: root.title;
@@ -208,15 +227,18 @@ component ShortcutRow inherits HorizontalLayout {
 }
 
 export component Settings inherits Window {
+    default-font-size: Theme.control-font-size;
     icon: @image-url("../assets/icon.png");
-    title: "UTools 设置";
-    preferred-width: 768px;
-    preferred-height: 584px;
-    min-width: 690px;
-    min-height: 470px;
-    max-width: 960px;
-    max-height: 800px;
+    title: "桌雀设置";
+    preferred-width: 768 * Theme.unit;
+    preferred-height: 584 * Theme.unit;
+    min-width: 690 * Theme.unit;
+    min-height: 470 * Theme.unit;
+    max-width: 960 * Theme.unit;
+    max-height: 800 * Theme.unit;
     background: Theme.background;
+    in property <[string]> ui-sizes;
+    in property <int> ui-size;
     in property <bool> autostart;
     in property <bool> admin;
     in property <bool> guides;
@@ -225,6 +247,7 @@ export component Settings inherits Window {
     in property <int> snap: 1;
     in property <int> scroll-level;
     in property <int> scroll-limit;
+    in property <int> scroll-preview-index;
     in property <int> ocr-unload;
     in property <int> model-progress: -1;
     callback refresh-model();
@@ -244,6 +267,7 @@ export component Settings inherits Window {
     callback set-option(int, int);
     callback edit(int);
     callback reset-keys();
+    callback clear-history();
     callback check-update();
     in property <bool> can-update;
     in property <string> update-version;
@@ -253,9 +277,10 @@ export component Settings inherits Window {
     property <int> page: 0;
     property <int> key-tab;
     property <int> other-tab;
+    property <bool> kvm-page: root.windows-features && root.page == 4 && root.other-tab == 3;
     property <int> performance-tab;
     out property <int> action-kind: root.page == 3 ? 0 : root.page == 2 && root.key-tab == 1 ? 1 :
-        root.page == 4 && root.other-tab > 0 ? 1 + root.other-tab : -1;
+        root.page == 4 && root.other-tab > 0 && root.other-tab <= 2 ? 1 + root.other-tab : -1;
     changed action-kind => { if root.action-kind > 0 { MouseSettings.refresh(); } }
     property <[{name: string, icon: string}]> pages: [
         { name: "通用", icon: "M3 6H8 M14 6H21 M3 17H13 M19 17H21 M8 3H14V9H8Z M13 14H19V20H13Z" },
@@ -273,7 +298,6 @@ export component Settings inherits Window {
         "恢复上次关闭的贴图",
         "关闭所有贴图窗口",
         "文字识别",
-        "拖拽区",
         "复制截图",
         "保存截图",
         "固定到屏幕",
@@ -282,7 +306,10 @@ export component Settings inherits Window {
         "切换 HEX / RGB",
         "复制颜色值",
         "完成文字输入",
-        "按住光标移动减慢"
+        "按住光标移动减慢",
+        "拖拽区",
+        "录音",
+        "历史贴图"
     ];
 
     FocusScope {
@@ -291,50 +318,50 @@ export component Settings inherits Window {
 
     HorizontalLayout {
         Rectangle {
-            width: 178px;
+            width: 178 * Theme.unit;
             // 切页时让侧栏整体重绘，避免软件渲染器在重叠的重绘区域重复混合图标。
             background: root.page >= 0 ? Theme.toolbar-background : transparent;
 
             VerticalLayout {
-                padding: 14px;
-                spacing: 5px;
+                padding: 14 * Theme.unit;
+                spacing: 5 * Theme.unit;
 
                 HorizontalLayout {
-                    height: 66px;
-                    padding-left: 12px;
-                    spacing: 10px;
+                    height: 66 * Theme.unit;
+                    alignment: center;
+                    spacing: 14 * Theme.unit;
                     cross-axis-alignment: center;
 
                     Image {
                         source: root.icon;
-                        width: 32px;
-                        height: 32px;
+                        width: 32 * Theme.unit;
+                        height: 32 * Theme.unit;
                     }
 
                     Label {
-                        text: "UTools";
-                        font-size: 19px;
+                        text: "桌雀";
+                        font-size: 19 * Theme.unit;
                         font-weight: 700;
                     }
                 }
 
                 for item[i] in root.pages: Rectangle {
-                    height: 42px;
-                    border-radius: 8px;
+                    height: 42 * Theme.unit;
+                    border-radius: 8 * Theme.unit;
                     background: root.page == i ? Theme.accent.with-alpha(0.13) : nav.has-hover ? Theme.button-hover : transparent;
 
                     HorizontalLayout {
-                        padding-left: 16px;
-                        spacing: 12px;
+                        padding-left: 16 * Theme.unit;
+                        spacing: 12 * Theme.unit;
                         cross-axis-alignment: center;
 
                         Path {
-                            width: 18px;
-                            height: 18px;
+                            width: 18 * Theme.unit;
+                            height: 18 * Theme.unit;
                             viewbox-width: 24;
                             viewbox-height: 24;
                             commands: item.icon;
-                            stroke-width: 1.4px;
+                            stroke-width: 1.4 * Theme.unit;
                             stroke-line-cap: round;
                             stroke-line-join: round;
                             stroke: root.page == i ? Theme.accent : Theme.muted;
@@ -347,6 +374,7 @@ export component Settings inherits Window {
                     }
 
                     nav := ClickArea {
+                        scroll-event(e) => { accept }
                         clicked => { root.page = i; }
                     }
                 }
@@ -363,34 +391,34 @@ export component Settings inherits Window {
             details := VerticalLayout {
                 width: scroll.visible-width;
                 height: scroll.content-height;
-                padding-left: 30px;
-                padding-right: 30px;
-                padding-top: 24px;
-                padding-bottom: 20px;
-                spacing: 12px;
+                padding-left: 30 * Theme.unit;
+                padding-right: 30 * Theme.unit;
+                padding-top: 24 * Theme.unit;
+                padding-bottom: 20 * Theme.unit;
+                spacing: 12 * Theme.unit;
 
                 Label {
                     text: root.pages[root.page].name;
-                    font-size: 24px;
-                    height: 34px;
+                    font-size: 24 * Theme.unit;
+                    height: 34 * Theme.unit;
                     font-weight: 700;
                 }
 
                 if root.page == 0: VerticalLayout {
-                    spacing: 14px;
+                    spacing: 14 * Theme.unit;
                     alignment: start;
 
                     VerticalLayout {
-                        spacing: 5px;
-                        padding-bottom: 10px;
+                        spacing: 5 * Theme.unit;
+                        padding-bottom: 10 * Theme.unit;
                         Label {
                             text: "外观模式";
-                            height: 32px;
+                            height: 32 * Theme.unit;
                             font-weight: 600;
                         }
 
                         HorizontalLayout {
-                            spacing: 12px;
+                            spacing: 12 * Theme.unit;
                             for name[i] in ["跟随系统", "浅色", "深色"]: AppearanceCard {
                                 mode: i;
                                 text: name;
@@ -404,18 +432,18 @@ export component Settings inherits Window {
                         hint: Theme.tone == 0 ? "使用系统强调色" : "应用于选区和工具栏";
 
                         HorizontalLayout {
-                            spacing: 8px;
+                            spacing: 8 * Theme.unit;
                             for color[i] in Theme.accents: Rectangle {
-                                width: 32px;
-                                height: 32px;
-                                border-radius: 16px;
-                                border-width: 2px;
+                                width: 32 * Theme.unit;
+                                height: 32 * Theme.unit;
+                                border-radius: 16 * Theme.unit;
+                                border-width: 2 * Theme.unit;
                                 border-color: i == Theme.tone ? color : swatch.has-hover ? Theme.border : transparent;
 
                                 Rectangle {
-                                    width: 24px;
-                                    height: 24px;
-                                    border-radius: 12px;
+                                    width: 24 * Theme.unit;
+                                    height: 24 * Theme.unit;
+                                    border-radius: 12 * Theme.unit;
                                     background: color;
                                     if i == 0: Path {
                                         viewbox-width: 23;
@@ -430,6 +458,15 @@ export component Settings inherits Window {
                                 }
                             }
                         }
+                    }
+
+                    ComboRow {
+                        title: "UI 大小";
+                        hint: "等比缩放设置窗口、工具窗口和工具栏";
+                        input-width: 100 * Theme.unit;
+                        options: root.ui-sizes;
+                        value: root.ui-size;
+                        selected(n) => { root.set-option(16, n); }
                     }
 
                     ToggleRow {
@@ -447,7 +484,7 @@ export component Settings inherits Window {
                 }
                 if root.page == 1: VerticalLayout {
                     alignment: start;
-                    spacing: 12px;
+                    spacing: 12 * Theme.unit;
 
                     ToggleRow {
                         title: "鼠标辅助线";
@@ -480,9 +517,21 @@ export component Settings inherits Window {
                         value: root.snap;
                         selected(n) => { root.set-option(9, n); }
                     }
+
+                    SettingRow {
+                        title: "清理截图记录";
+                        hint: "只清理已关闭的贴图，保留当前屏幕上的贴图记录";
+                        ActionButton {
+                            text: "清理";
+                            width: 84 * Theme.unit;
+                            danger: true;
+                            clicked => { root.clear-history(); }
+                        }
+                    }
                 }
                 if root.page == 2 || root.page == 4: Tabs {
-                    items: root.page == 2 ? ["软件快捷键", "全局热键"] : ["拖拽区", "边缘滚动", "触发角"];
+                    items: root.page == 2 ? ["软件快捷键", "全局热键"] : root.windows-features
+                        ? ["拖拽区", "边缘滚动", "触发角", "软件 KVM"] : ["拖拽区", "边缘滚动", "触发角"];
                     current: root.page == 2 ? root.key-tab : root.other-tab;
                     selected(i) => {
                         if root.page == 2 { root.key-tab = i; }
@@ -492,18 +541,17 @@ export component Settings inherits Window {
                 if root.page == 2 && root.key-tab == 0: VerticalLayout {
                     Hint {
                         text: "点击按键框输入快捷键，支持 Ctrl、Shift、Alt 组合，按 Esc 或点击其他位置取消。";
-                        height: 20px;
+                        height: 20 * Theme.unit;
                     }
 
-                    for name[i] in root.actions: VerticalLayout {
-                        property <int> key-index: i == 4 ? 13 : i > 4 ? i - 1 : i;
-                        if i == 0 || i == 5: HorizontalLayout {
-                            height: 32px;
-                            spacing: 12px;
+                    for key-index in [0, 15, 1, 2, 3, 14, 13, 4, 5, 6, 7, 8, 9, 10, 11, 12]: VerticalLayout {
+                        if key-index == 0 || key-index == 4: HorizontalLayout {
+                            height: 32 * Theme.unit;
+                            spacing: 12 * Theme.unit;
                             cross-axis-alignment: center;
 
                             Hint {
-                                text: i == 0 ? "全局" : "截图时";
+                                text: key-index == 0 ? "全局" : "截图时";
                                 font-weight: 600;
                             }
 
@@ -512,16 +560,16 @@ export component Settings inherits Window {
                                 background: Theme.divider;
                             }
                         }
-                        ShortcutRow {
-                            title: name;
-                            editing: root.editing == parent.key-index;
-                            value: self.editing ? root.pending : root.shortcuts[parent.key-index];
-                            conflict: root.conflicts[parent.key-index];
-                            edit => { root.edit(parent.key-index); }
+                        if key-index != 14 || root.windows-features: ShortcutRow {
+                            title: root.actions[key-index];
+                            editing: root.editing == key-index;
+                            value: self.editing ? root.pending : root.shortcuts[key-index];
+                            conflict: root.conflicts[key-index];
+                            edit => { root.edit(key-index); }
                         }
                     }
                     Rectangle {
-                        min-height: 12px;
+                        min-height: 12 * Theme.unit;
                     }
 
                     HorizontalLayout {
@@ -543,7 +591,7 @@ export component Settings inherits Window {
                 }
                 if root.page == 4 && root.other-tab == 0: VerticalLayout {
                     alignment: start;
-                    spacing: 12px;
+                    spacing: 12 * Theme.unit;
                     ToggleRow {
                         title: "启用拖拽区";
                         hint: "临时存放文件和文本，方便在不同窗口取用（退出应用后清空）";
@@ -557,9 +605,9 @@ export component Settings inherits Window {
                         toggled(n) => { root.set-option(11, n); }
                     }
                     HorizontalLayout {
-                        spacing: 12px;
+                        spacing: 12 * Theme.unit;
                         for name[i] in ["行数", "列数"]: NumberRow {
-                            height: 54px;
+                            height: 54 * Theme.unit;
                             horizontal-stretch: 1;
                             title: name;
                             minimum: 2;
@@ -569,13 +617,18 @@ export component Settings inherits Window {
                         }
                     }
                 }
+                if root.kvm-page && root.admin: KvmPanel { }
+                if root.kvm-page && !root.admin: SettingRow {
+                    title: "软件 KVM";
+                    hint: "请先在通用中开启增强权限兼容";
+                }
                 if root.action-kind >= 2: ActionList {
                     kind: root.action-kind;
                     hint: root.other-tab == 1 ? "鼠标在屏幕边缘滚动或按下中键时执行" : "鼠标移入屏幕角落时执行";
                 }
                 if root.page == 5: VerticalLayout {
                     alignment: start;
-                    spacing: 12px;
+                    spacing: 12 * Theme.unit;
 
                     Tabs {
                         items: ["长截图", "OCR"];
@@ -583,7 +636,7 @@ export component Settings inherits Window {
                         selected(i) => { root.performance-tab = i; }
                     }
                     if root.performance-tab == 0: VerticalLayout {
-                        spacing: 12px;
+                        spacing: 12 * Theme.unit;
                         ComboRow {
                             title: "长截图性能";
                             hint: "档位越高，准确率越高，但计算时间越长";
@@ -594,18 +647,26 @@ export component Settings inherits Window {
                         ComboRow {
                             title: "长截图最大尺寸";
                             hint: "最长边（px），总像素上限约 " + ["1678", "3355", "5033"][root.scroll-limit] + " 万";
-                            input-width: 96px;
+                            input-width: 96 * Theme.unit;
                             options: ["16,384", "32,768", "49,152"];
                             value: root.scroll-limit;
                             selected(n) => { root.set-option(15, n); }
                         }
+                        ComboRow {
+                            title: "长截图预览刷新率";
+                            hint: "降低刷新率可减少预览开销，不影响采集和拼接";
+                            input-width: 96 * Theme.unit;
+                            options: ["5 FPS", "10 FPS", "15 FPS", "30 FPS"];
+                            value: root.scroll-preview-index;
+                            selected(n) => { root.set-option(17, n); }
+                        }
                     }
                     if root.performance-tab == 1: VerticalLayout {
-                        spacing: 12px;
+                        spacing: 12 * Theme.unit;
                         ComboRow {
                             title: "OCR 模型自动卸载";
                             hint: "释放 OCR 模型的内存，但会影响 OCR 识别速度";
-                            input-width: 110px;
+                            input-width: 120 * Theme.unit;
                             options: ["立即", "空闲 1 分钟", "空闲 5 分钟", "关闭"];
                             value: root.ocr-unload;
                             selected(n) => { root.set-option(5, n); }
@@ -638,10 +699,10 @@ export component Settings inherits Window {
                 }
                 if root.page == 6: VerticalLayout {
                     alignment: start;
-                    spacing: 12px;
+                    spacing: 12 * Theme.unit;
                     for name[i] in ["导出配置", "导入配置"]: SettingRow {
                         title: name;
-                        hint: i == 0 ? "导出包含应用当前配置的文件" : "从文件恢复应用配置，替换当前设置";
+                        hint: i == 0 ? "选择要保存到文件的配置" : "从文件中选择要恢复的配置";
 
                         ActionButton {
                             text: i == 0 ? "导出…" : "导入…";
@@ -654,17 +715,17 @@ export component Settings inherits Window {
                 }
                 if root.page == 7: VerticalLayout {
                     alignment: center;
-                    spacing: 12px;
+                    spacing: 12 * Theme.unit;
 
                     Image {
                         source: root.icon;
-                        height: 84px;
+                        height: 84 * Theme.unit;
                         image-fit: contain;
                     }
 
                     Label {
-                        text: "UTools";
-                        font-size: 26px;
+                        text: "桌雀 · ZhuoQue";
+                        font-size: 26 * Theme.unit;
                         font-weight: 700;
                         horizontal-alignment: center;
                     }
@@ -681,7 +742,7 @@ export component Settings inherits Window {
 
                     HorizontalLayout {
                         alignment: center;
-                        spacing: 6px;
+                        spacing: 6 * Theme.unit;
 
                         Hint {
                             text: "作者";
@@ -698,7 +759,7 @@ export component Settings inherits Window {
                     }
 
                     Rectangle {
-                        height: 54px;
+                        height: 54 * Theme.unit;
                         if root.can-update && root.update-progress < 0: ActionButton {
                             x: (parent.width - self.width) / 2;
                             text: root.update-version == "" ? "检查更新" : "立即更新";
@@ -708,8 +769,8 @@ export component Settings inherits Window {
                         if root.update-progress >= 0: HorizontalLayout {
                             alignment: center;
                             cross-axis-alignment: center;
-                            spacing: 10px;
-                            DownloadProgress { width: 168px; percent: root.update-progress; }
+                            spacing: 10 * Theme.unit;
+                            DownloadProgress { width: 168 * Theme.unit; percent: root.update-progress; }
                             Hint { text: "正在下载 · " + root.update-progress + "%"; }
                         }
                     }

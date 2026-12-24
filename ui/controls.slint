@@ -40,23 +40,25 @@ export component ToolPanel inherits Rectangle {
 // 工具栏，内容超过屏幕宽度时可以横向滚动
 export component ToolBar inherits ToolPanel {
     in property <length> limit-width: 10000px;
-    in property <length> horizontal-padding: 4px;
+    in property <length> horizontal-padding: 4 * Theme.unit;
 
     width: min(row.preferred-width, root.limit-width);
-    height: 40px;
+    height: Theme.toolbar-height;
 
     Flickable {
         width: 100%;
         height: 100%;
+        content-width: row.width;
 
         row := HorizontalLayout {
+            x: 0px;
             width: self.preferred-width;
-            height: 40px;
-            padding-top: 4px;
-            padding-bottom: 4px;
+            height: root.height;
+            padding-top: 4 * Theme.unit;
+            padding-bottom: 4 * Theme.unit;
             padding-left: root.horizontal-padding;
             padding-right: root.horizontal-padding;
-            spacing: 4px;
+            spacing: 4 * Theme.unit;
             alignment: center;
             cross-axis-alignment: center;
             @children
@@ -66,8 +68,8 @@ export component ToolBar inherits ToolPanel {
 
 component ToolArrow inherits Path {
     in property <bool> up;
-    width: 10px;
-    height: 6px;
+    width: 10 * Theme.unit;
+    height: 6 * Theme.unit;
     viewbox-width: 10;
     viewbox-height: 6;
     commands: root.up ? "M1 5 L5 1 L9 5" : "M1 1 L5 5 L9 1";
@@ -90,12 +92,12 @@ export component ToolSpinBox inherits Rectangle {
 
     in-out property <int> value: root.minimum;
 
-    in property <length> input-width: 64px;
+    in property <length> input-width: 64 * Theme.unit;
 
-    property <length> label-offset: root.labelText == "" ? 0px : label.preferred-width + 5px;
+    property <length> label-offset: root.labelText == "" ? 0px : label.preferred-width + 5 * Theme.unit;
 
     preferred-width: root.label-offset + root.input-width;
-    height: 30px;
+    height: 30 * Theme.unit;
     horizontal-stretch: 0;
     vertical-stretch: 0;
 
@@ -129,6 +131,7 @@ export component ToolSpinBox inherits Rectangle {
     // 标签
     label := ToolText {
         text: root.labelText;
+        font-size: Theme.control-font-size;
         x: 0px;
         y: (root.height - self.height) / 2;
         width: self.preferred-width;
@@ -149,13 +152,13 @@ export component ToolSpinBox inherits Rectangle {
 
         // 数字输入框
         editor := TextInput {
-            x: 4px;
+            x: 4 * Theme.unit;
             y: 0px;
-            width: field.width - 28px;
+            width: field.width - 28 * Theme.unit;
             height: root.height;
 
             text: root.display-value();
-            font-size: 14px;
+            font-size: 14 * Theme.unit;
             color: root.enabled ? Theme.foreground : Theme.icon-disabled;
 
             horizontal-alignment: center;
@@ -192,19 +195,19 @@ export component ToolSpinBox inherits Rectangle {
 
         // 数值与箭头之间的竖分割线
         Rectangle {
-            x: field.width - 22px;
-            y: 2px;
+            x: field.width - 22 * Theme.unit;
+            y: 2 * Theme.unit;
             width: 1px;
-            height: root.height - 4px;
+            height: root.height - 4 * Theme.unit;
             background: Theme.border;
         }
 
         // 右侧垂直排列的上下箭头
         for i in 2: Rectangle {
-            x: field.width - 21px;
-            y: 1px + i * (root.height - 2px) / 2;
-            width: 20px;
-            height: (root.height - 2px) / 2;
+            x: field.width - 21 * Theme.unit;
+            y: Theme.unit + i * self.height;
+            width: 20 * Theme.unit;
+            height: (root.height - 2 * Theme.unit) / 2;
 
             property <bool> available: root.enabled && (i == 0 ? root.value < root.maximum : root.value > root.minimum);
 
@@ -229,9 +232,9 @@ export component ToolSpinBox inherits Rectangle {
 
         // 上下箭头之间的横分割线
         Rectangle {
-            x: field.width - 21px;
+            x: field.width - 21 * Theme.unit;
             y: root.height / 2;
-            width: 20px;
+            width: 20 * Theme.unit;
             height: 1px;
             background: Theme.border;
         }
@@ -243,10 +246,10 @@ export component ToolCheckBox inherits Rectangle {
     in property <string> text;
     in property <bool> enabled: true;
     in-out property <bool> checked: false;
-    in property <length> label-spacing: 6px;
+    in property <length> label-spacing: 6 * Theme.unit;
 
-    width: 18px + root.label-spacing + label.preferred-width;
-    height: 28px;
+    width: 18 * Theme.unit + root.label-spacing + label.preferred-width;
+    height: 28 * Theme.unit;
 
     horizontal-stretch: 0;
     vertical-stretch: 0;
@@ -257,8 +260,8 @@ export component ToolCheckBox inherits Rectangle {
         cross-axis-alignment: center;
 
         Rectangle {
-            width: 18px;
-            height: 18px;
+            width: 18 * Theme.unit;
+            height: self.width;
 
             border-width: 1px;
             border-radius: 3px;
@@ -269,8 +272,8 @@ export component ToolCheckBox inherits Rectangle {
             Path {
                 visible: root.checked;
 
-                width: 12px;
-                height: 12px;
+                width: 12 * Theme.unit;
+                height: 12 * Theme.unit;
 
                 viewbox-width: 12;
                 viewbox-height: 12;
@@ -286,6 +289,7 @@ export component ToolCheckBox inherits Rectangle {
 
         label := Text {
             text: root.text;
+            font-size: Theme.control-font-size;
             color: root.enabled ? Theme.foreground : Theme.icon-disabled;
             vertical-alignment: center;
         }
@@ -303,21 +307,21 @@ export component ToolCheckBox inherits Rectangle {
 component ToolMenuList inherits Rectangle {
     in property <[string]> model;
     in property <int> current-index;
-    in property <length> item-height: 28px;
-    in property <length> font-size: 12px;
+    in property <length> item-height: 28 * Theme.unit;
+    in property <length> font-size: 12 * Theme.unit;
     callback selected(int);
 
-    preferred-height: root.model.length * root.item-height + 8px;
+    preferred-height: root.model.length * root.item-height + 8 * Theme.unit;
     background: Theme.toolbar-background;
     border-width: 1px;
     border-color: Theme.border;
     border-radius: 4px;
 
     scroll := ScrollView {
-        x: 4px;
-        y: 4px;
-        width: parent.width - 8px;
-        height: parent.height - 8px;
+        x: 4 * Theme.unit;
+        y: 4 * Theme.unit;
+        width: parent.width - 8 * Theme.unit;
+        height: parent.height - 8 * Theme.unit;
 
         horizontal-scrollbar-policy: always-off;
         vertical-scrollbar-policy: as-needed;
@@ -343,8 +347,8 @@ component ToolMenuList inherits Rectangle {
                 transparent;
 
             ToolText {
-                x: 6px;
-                width: parent.width - 12px;
+                x: 6 * Theme.unit;
+                width: parent.width - 12 * Theme.unit;
                 height: 100%;
 
                 text: item;
@@ -376,33 +380,33 @@ export component ToolComboBox inherits Rectangle {
     in-out property <int> current-index: 0;
 
     out property <string> current-value: root.current-index >= 0 && root.current-index < root.model.length ? root.model[root.current-index] : "";
-    in property <length> font-size: 12px;
+    in property <length> font-size: 12 * Theme.unit;
 
     callback selected();
     // 独立工具栏没有容纳弹层的空间，由宿主在屏幕上展开菜单
     callback menu-request();
 
     in property <MenuBounds> bounds;
-    property <length> item-height: 28px;
-    property <length> popup-gap: 4px;
+    property <length> item-height: 28 * Theme.unit;
+    property <length> popup-gap: 4 * Theme.unit;
 
     property <length> above-space: max(0px, root.bounds.top - root.popup-gap);
     property <length> below-space: max(0px, root.bounds.screen-height - root.bounds.bottom - root.popup-gap);
 
     property <bool> open-above:
         root.bounds.prefer-above
-        ? (root.above-space >= 36px
+        ? (root.above-space >= 36 * Theme.unit
         || root.above-space >= root.below-space)
-        : (root.below-space < 36px
+        : (root.below-space < 36 * Theme.unit
         && root.above-space > root.below-space);
 
     property <length> popup-height: min(
-        root.model.length * root.item-height + 8px,
-        232px,
+        root.model.length * root.item-height + 8 * Theme.unit,
+        232 * Theme.unit,
         root.open-above ? root.above-space : root.below-space);
 
-    preferred-width: 100px;
-    height: 30px;
+    preferred-width: 100 * Theme.unit;
+    height: 30 * Theme.unit;
 
     horizontal-stretch: 0;
     vertical-stretch: 0;
@@ -418,8 +422,8 @@ export component ToolComboBox inherits Rectangle {
 
     // 当前选项
     Text {
-        x: 8px;
-        width: max(0px, root.width - 30px);
+        x: 8 * Theme.unit;
+        width: max(0px, root.width - 30 * Theme.unit);
         height: 100%;
 
         text: root.current-value;
@@ -431,7 +435,7 @@ export component ToolComboBox inherits Rectangle {
     }
 
     ToolArrow {
-        x: root.width - 18px;
+        x: root.width - 18 * Theme.unit;
         up: popup.is-open;
         stroke: root.enabled ? Theme.foreground : Theme.icon-disabled;
     }
@@ -442,7 +446,7 @@ export component ToolComboBox inherits Rectangle {
         clicked => {
             if root.bounds.screen-height == 0px { root.menu-request(); }
             else if popup.is-open { popup.close(); }
-            else if root.popup-height >= 36px { popup.show(); }
+            else if root.popup-height >= 36 * Theme.unit { popup.show(); }
         }
     }
 
@@ -476,7 +480,7 @@ export component ToolComboBox inherits Rectangle {
 
 // 下拉菜单独立成窗，不扩大工具栏的鼠标拦截范围
 export component ToolMenu inherits Window {
-    title: "UTools 选项";
+    title: "桌雀选项";
     no-frame: true;
     always-on-top: true;
     resize-border-width: 0px;
@@ -484,8 +488,8 @@ export component ToolMenu inherits Window {
     height: root.content-height * 1px;
     background: transparent;
 
-    in property <length> font-size: 12px;
-    in property <length> menu-width: 90px;
+    in property <length> font-size: 12 * Theme.unit;
+    in property <length> menu-width: 90 * Theme.unit;
     in property <[string]> model;
     in property <int> current-index;
     out property <float> content-height: list.preferred-height / 1px;
@@ -502,16 +506,16 @@ export component ToolMenu inherits Window {
 export component ColorStrip inherits Rectangle {
     in-out property <color> value;
 
-    width: 144px;
-    height: 24px;
+    width: 144 * Theme.unit;
+    height: 24 * Theme.unit;
 
     HorizontalLayout {
-        spacing: 3px;
+        spacing: 3 * Theme.unit;
         cross-axis-alignment: center;
 
         for c in Theme.pen-colors: Rectangle {
-            width: 18px;
-            height: 18px;
+            width: 18 * Theme.unit;
+            height: 18 * Theme.unit;
             background: c;
             border-width: root.value == c ? 2px : 1px;
             border-color: root.value == c ? Theme.selection-border : Theme.swatch-border;
@@ -527,12 +531,12 @@ export component ColorStrip inherits Rectangle {
 
 // 工具栏分割线组件
 export component ToolSeparator inherits Rectangle {
-    width: 11px;
-    height: 32px;
+    width: 11 * Theme.unit;
+    height: 32 * Theme.unit;
 
     Rectangle {
-        width: 1.5px;
-        height: 24px;
+        width: 1.5 * Theme.unit;
+        height: 24 * Theme.unit;
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
         background: Theme.border;
@@ -543,7 +547,7 @@ export component ToolSeparator inherits Rectangle {
 export component ToolButton inherits Rectangle {
     in property <string> tip;
     in property <color> icon-color: Theme.foreground;
-    in property <length> icon-size: 20px;
+    in property <length> icon-size: 20 * Theme.unit;
     in property <bool> icon-filled: false;
     in property <length> stroke-width: 1.6px;
     in property <string> commands;
@@ -555,8 +559,8 @@ export component ToolButton inherits Rectangle {
 
     callback clicked();
 
-    width: 32px;
-    height: 32px;
+    width: 32 * Theme.unit;
+    height: self.width;
     border-radius: 3px;
     background: root.dimmed ? transparent :
         touch.pressed ? Theme.button-pressed :
@@ -572,7 +576,7 @@ export component ToolButton inherits Rectangle {
             viewbox-width: 24;
             viewbox-height: 24;
             stroke: root.dimmed ? Theme.icon-disabled : root.icon-color;
-            stroke-width: root.icon-filled ? 0px : root.stroke-width;
+            stroke-width: root.icon-filled ? 0px : root.stroke-width * (Theme.unit / 1px);
             fill: root.icon-filled ? self.stroke : transparent;
             commands: root.commands;
         }
@@ -596,7 +600,7 @@ export component ImageActions inherits HorizontalLayout {
     in property <bool> enabled: true;
     in property <bool> exporting;
     callback action(int);
-    spacing: 4px;
+    spacing: 4 * Theme.unit;
 
     for item[i] in [
         { id: 4, tip: "固定到屏幕", path: "M14 3 L21 10 L16 13 L14 21 L3 10 L11 7 Z M8.5 15.5 L3 21" },

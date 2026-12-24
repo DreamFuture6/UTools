@@ -1,7 +1,5 @@
 const BORDER: f32 = 3.0;
 const GAP: f32 = 8.0;
-const TOOLBAR_HEIGHT: f32 = 40.0;
-const TOOLBAR_SPACE: f32 = TOOLBAR_HEIGHT + GAP;
 
 use crate::scroll_native::{Source, configure_window};
 use crate::utils::{
@@ -62,10 +60,14 @@ struct Session {
 #[derive(Clone, Copy)]
 struct Layout {
     bar: [f32; 2],
+    side: bool,
     preview: [f32; 3],
 }
 
+pub type Active = RefCell<Option<Rc<Manager>>>;
+
 pub struct Manager {
+    owner: std::rc::Weak<Active>,
     overlay: ScrollOverlay,
     bar: ScrollToolbar,
     menu: ToolMenu,
@@ -78,11 +80,16 @@ pub struct Manager {
 }
 
 impl Manager {
-    pub fn new(
+    pub async fn start(
+        owner: &Rc<Active>,
         pins: Rc<crate::pin::Manager>,
         clipboard: Rc<RefCell<arboard::Clipboard>>,
-    ) -> Result<Rc<Self>> {
+        capture: &Capture,
+        id: u32,
+        original: &RgbaImage,
+    ) -> Result<()> {
         let m = Rc::new(Self {
+            owner: Rc::downgrade(owner),
             overlay: crate::settings::themed(ScrollOverlay::new()?),
             bar: crate::settings::themed(ScrollToolbar::new()?),
             menu: crate::settings::tool_menu()?,
@@ -126,18 +133,17 @@ impl Manager {
             });
         }
 
-        Ok(m)
-    }
-
-    pub fn is_active(&self) -> bool {
-        self.session.borrow().is_some()
-    }
-
-    pub fn start(self: &Rc<Self>, capture: &Capture, id: u32, original: &RgbaImage) -> Result<()> {
-        if self.is_active() {
-            return Ok(());
+        for window in [m.overlay.window(), m.bar.window(), m.menu.window()] {
+            let _native = window.winit_window().await?;
+            #[cfg(windows)]
+            crate::utils::prepare_tool_window(&_native);
         }
+        m.open(capture, id, original)?;
+        owner.replace(Some(m));
+        Ok(())
+    }
 
+    fn open(self: &Rc<Self>, capture: &Capture, id: u32, original: &RgbaImage) -> Result<()> {
         let screen = original.dimensions();
         let crop = capture_bounds(capture, screen);
 
@@ -163,9 +169,13 @@ impl Manager {
             y1 as f32 / screen.1 as f32 * sh,
         ];
 
-        // 判断选区上方和下方是否有足够的工具栏空间
+        // 本次采集期间固定工具栏尺寸，避免调整设置时遮住采集区域。
+        let unit = capture.global::<crate::Theme>().get_unit();
+        self.bar.global::<crate::Theme>().set_unit(unit);
+        self.menu.global::<crate::Theme>().set_unit(unit);
+        let bar_space = self.bar.global::<crate::Theme>().get_toolbar_height() + GAP;
         let vertical_space = area[1].max(sh - area[3]) - BORDER;
-        let available_width = if vertical_space >= TOOLBAR_SPACE {
+        let available_width = if vertical_space >= bar_space {
             sw
         } else {
             // 全高度选区：使用左右两侧较宽的一侧
@@ -177,7 +187,7 @@ impl Manager {
         };
 
         self.bar.set_available_width(available_width);
-        let layout = place(sw, sh, area, self.bar.get_content_width())?;
+        let layout = place(sw, sh, area, self.bar.get_content_width(), bar_space)?;
 
         self.overlay
             .window()
@@ -213,6 +223,7 @@ impl Manager {
         // 用未标注的冻结原图作为拼接基准，避免窗口切换动画混入首帧。
         let first = crop_image(original, crop);
         let level = capture.get_scroll_level() as u8;
+        let fps = capture.get_scroll_preview_fps() as u8;
         let result = (|| -> Result<()> {
             capture.hide()?;
             self.show_windows()?;
@@ -220,7 +231,15 @@ impl Manager {
             std::thread::Builder::new()
                 .name("scroll-capture".into())
                 .spawn(move || {
-                    worker(id, screen, crop, first, (level, limit), commands, replies);
+                    worker(
+                        id,
+                        screen,
+                        crop,
+                        first,
+                        (level, limit, fps),
+                        commands,
+                        replies,
+                    );
                 })?;
 
             Ok(())
@@ -248,10 +267,6 @@ impl Manager {
         let session = self.session.borrow();
         let s = session.as_ref().ok_or("长截图已经关闭")?;
 
-        #[cfg(windows)]
-        for window in [self.overlay.window(), self.bar.window(), self.menu.window()] {
-            window.with_winit_window(crate::utils::prepare_tool_window);
-        }
         self.overlay.show()?;
         configure_window(self.overlay.window(), true)?;
 
@@ -286,33 +301,35 @@ impl Manager {
         let sw = self.overlay.window().size().width as f32 / s.scale;
         let sh = self.overlay.window().size().height as f32 / s.scale;
 
-        let mx = if s.area[1] - BORDER < TOOLBAR_SPACE && sh - s.area[3] - BORDER < TOOLBAR_SPACE {
+        self.menu.set_model(self.bar.get_directions());
+        let width = self.menu.get_menu_width();
+        let height = self.menu.get_content_height();
+        let mx = if s.layout.side {
             // 侧面工具栏布局
             if bx >= s.area[2] {
-                (bx + x).clamp(s.area[2] + 8., sw - 118.) // 右侧
+                (bx + x).clamp(s.area[2] + GAP, sw - width - GAP)
             } else {
-                (bx + x).clamp(8., s.area[0] - 118.) // 左侧
+                (bx + x).clamp(GAP, s.area[0] - width - GAP)
             }
         } else {
-            (bx + x).clamp(0., (sw - 110.).max(0.)) // 原有工具栏布局
+            (bx + x).clamp(0., (sw - width).max(0.))
         };
 
         let clear = |my: f32| {
             my >= 0.
-                && my + 64. <= sh
-                && (mx + 110. <= s.area[0]
+                && my + height <= sh
+                && (mx + width <= s.area[0]
                     || mx >= s.area[2]
-                    || my + 64. <= s.area[1]
+                    || my + height <= s.area[1]
                     || my >= s.area[3])
         };
 
         // 向下或向上展开；不足时放入预留的工具栏外部区域
-        let my = [by + y + 4., by - 68., by, sh - 64., 0.]
+        let my = [by + y + 4., by - height - 4., by, sh - height, 0.]
             .into_iter()
             .find(|v| clear(*v))
             .ok_or("没有可用的下拉菜单位置")?;
 
-        self.menu.set_model(self.bar.get_directions());
         self.menu
             .set_current_index(self.bar.get_horizontal() as i32);
 
@@ -371,27 +388,32 @@ impl Manager {
     fn poll(&self) {
         loop {
             // 取出消息后立即释放 RefCell 借用，再执行窗口操作
-            let reply = self
-                .session
-                .borrow()
-                .as_ref()
-                .and_then(|s| s.rx.try_recv().ok());
+            let reply = {
+                let session = self.session.borrow();
+                let Some(s) = session.as_ref() else { break };
+                s.rx.try_recv()
+            };
 
             match reply {
-                Some(Reply::View(v)) => self.update(v),
-                Some(Reply::Limit) => crate::utils::notify("长截图已暂停", stitch::LIMIT_REACHED),
+                Ok(Reply::View(v)) => self.update(v),
+                Ok(Reply::Limit) => crate::utils::notify("长截图已暂停", stitch::LIMIT_REACHED),
 
-                Some(Reply::Error) => {
+                Ok(Reply::Error) => {
                     self.bar.set_busy(false);
                     self.set_status(false, false);
                 }
 
-                Some(Reply::Export(action, image)) => {
+                Ok(Reply::Export(action, image)) => {
                     self.bar.set_busy(false);
                     let _ = self.export(action, image);
                 }
 
-                None => break,
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.close();
+                    crate::utils::notify("长截图已停止", "无法继续采集屏幕，请重新框选");
+                    break;
+                }
             }
         }
     }
@@ -458,49 +480,37 @@ impl Manager {
     }
 
     fn export(&self, action: i32, image: RgbaImage) -> Result<()> {
-        match action {
+        let result = match action {
             1 => {
                 self.clipboard.borrow_mut().set_image(arboard::ImageData {
                     width: image.width() as usize,
                     height: image.height() as usize,
                     bytes: image.as_raw().as_slice().into(),
                 })?;
+                Ok(())
             }
-
             2 => {
-                // 隐藏长截图遮罩、工具栏及预览窗口
                 self.hide_windows();
-
-                if let Err(e) = save_image_dialog(&image) {
-                    self.show_windows()?;
-                    return Err(e);
-                }
+                save_image_dialog(&image)
             }
-
             4 => {
                 let position = {
                     let session = self.session.borrow();
                     let s = session.as_ref().ok_or("长截图已经关闭")?;
-
                     screen_position(s.origin, s.scale, s.area[0], s.area[1])
                 };
-
                 let pin = self.pins.prepare(image)?;
-
                 self.hide_windows();
-
-                if let Err(_e) = self.pins.show_new(pin, position.into()) {
-                    self.show_windows()?;
-                    return Err(_e);
-                }
+                self.pins.show_new(pin, position.into())
             }
-
             _ => return Ok(()),
+        };
+        if result.is_err() {
+            self.show_windows()?;
+        } else {
+            self.close();
         }
-
-        self.close();
-
-        Ok(())
+        result
     }
 
     fn hide_windows(&self) {
@@ -517,85 +527,63 @@ impl Manager {
         self.session.borrow_mut().take();
 
         self.hide_windows();
-        self.overlay.set_preview(Image::default());
-        self.overlay.set_has_preview(false);
+        if let Some(owner) = self.owner.upgrade() {
+            owner.take();
+        }
     }
 }
 
 // 所有坐标均为当前显示器内部的逻辑坐标
-fn place(sw: f32, sh: f32, area: [f32; 4], width: f32) -> Result<Layout> {
+fn place(sw: f32, sh: f32, area: [f32; 4], width: f32, bar_space: f32) -> Result<Layout> {
     let [left, top, right, bottom] = area;
     let left = left - BORDER;
     let top = top - BORDER;
     let right = right + BORDER;
     let bottom = bottom + BORDER;
+    let right_space = sw - right;
+    let side = sh - bottom < bar_space && top < bar_space;
 
-    // 选区上下均无法容纳工具栏时，改为侧面布局
-    if sh - bottom < TOOLBAR_SPACE && top < TOOLBAR_SPACE {
-        let right_space = sw - right;
-        let left_space = left;
-
-        let use_right = right_space >= left_space;
-        let side_width = right_space.max(left_space) - 16.;
-
-        if side_width < 160. || width > side_width {
+    // 按加上边框后的实际坐标复核宽度，缩放时可能与测量上限有舍入差异。
+    let (bar, px, pw, ph) = if side {
+        let available = right_space.max(left) - 2. * GAP;
+        if available < 160. || width > available {
             return Err("选区侧面没有足够的工具栏空间".into());
         }
-
-        let preview_width = side_width.min(200.);
-        let preview_height = (bottom - 56.).min(600.);
-
-        if preview_height < 72. {
-            return Err("屏幕高度不足以显示长截图预览".into());
+        let pw = available.min(200.);
+        let [bx, px] = if right_space >= left {
+            [right + GAP; 2]
+        } else {
+            [left - GAP - width, left - GAP - pw]
+        };
+        ([bx, GAP], px, pw, bottom - bar_space - GAP)
+    } else {
+        if width > sw {
+            return Err("屏幕宽度不足以显示工具栏".into());
         }
-
-        let bx = if use_right {
-            right + 8.
+        let bx = (right - width).clamp(0., sw - width);
+        let by = if bottom + bar_space <= sh {
+            bottom + GAP
         } else {
-            left - 8. - width
+            top - bar_space
         };
-
-        let px = if use_right {
-            right + 8.
+        let room = right_space - 2. * GAP;
+        let (px, pw) = if room >= 72. {
+            (right + GAP, room.min(200.))
+        } else if left - 2. * GAP >= 72. {
+            let w = (left - 2. * GAP).min(200.);
+            (left - GAP - w, w)
         } else {
-            left - 8. - preview_width
+            return Err("请在选区右侧或左侧留出至少 88px 的预览空间".into());
         };
-
-        return Ok(Layout {
-            bar: [bx, 8.],
-            preview: [px, preview_width, preview_height],
-        });
-    }
-
-    if width > sw {
-        return Err("屏幕宽度不足以显示工具栏".into());
-    }
-
-    let by = if bottom + TOOLBAR_SPACE <= sh {
-        bottom + GAP
-    } else if top >= TOOLBAR_SPACE {
-        top - TOOLBAR_SPACE
-    } else {
-        return Err("请在选区上方或下方留出约 86px 的工具栏空间".into());
+        ([bx, by], px, pw, bottom - GAP)
     };
-
-    let (px, pw) = if sw - right - 16. >= 72. {
-        (right + 8., (sw - right - 16.).min(200.))
-    } else if left - 16. >= 72. {
-        let w = (left - 16.).min(200.);
-        (left - 8. - w, w)
-    } else {
-        return Err("请在选区右侧或左侧留出至少 88px 的预览空间".into());
-    };
-
-    let ph = (bottom - GAP).min(600.); // 预览底部固定，限制预览区域的最大高度为 600px
     if ph < 72. {
         return Err("屏幕高度不足以显示长截图预览".into());
     }
-
     Ok(Layout {
-        bar: [(right - width).clamp(0., sw - width), by],
-        preview: [px, pw, ph],
+        bar,
+        side,
+        preview: [px, pw, ph.min(600.)],
     })
 }
 
@@ -620,7 +608,7 @@ fn worker(
     screen: (u32, u32),
     crop: [u32; 4],
     first: RgbaImage,
-    (level, limit): (u8, u32),
+    (level, limit, fps): (u8, u32, u8),
     commands: Receiver<Command>,
     replies: SyncSender<Reply>,
 ) {
@@ -634,7 +622,6 @@ fn worker(
         Source::new(id, screen, crop),
         Stitcher::new(first, false, samples, limit),
     ) else {
-        let _ = replies.send(Reply::Error);
         return;
     };
     let mut engine = Some(first);
@@ -644,7 +631,9 @@ fn worker(
     let _ = replies.send(Reply::View(view(&mut engine, horizontal, running, matched)));
 
     let interval = Duration::from_millis(ms);
-    let mut deadline = Instant::now() + Duration::from_millis(150);
+    let start = Instant::now();
+    let mut deadline = start + Duration::from_millis(150);
+    let mut preview_tick = 0;
 
     loop {
         let wait = if running {
@@ -654,6 +643,7 @@ fn worker(
         };
         let command = commands.recv_timeout(wait);
         let started = Instant::now();
+        let was_matched = matched;
 
         // 暂停时保留最后的匹配位置。切换方向先清空预览，下一周期再采集。
         let sample_now = match command {
@@ -716,6 +706,12 @@ fn worker(
 
         // 处理时间计入采集周期，导出前先通知界面已暂停。
         deadline = started + interval;
+        // 按固定时间段合并预览，保留未绘制的变化。操作指令及匹配状态变化立即反馈。
+        let tick = (started - start).as_millis() * u128::from(fps) / 1000;
+        if command.is_err() && running && matched == was_matched && tick == preview_tick {
+            continue;
+        }
+        preview_tick = tick;
         let state = view(&mut engine, horizontal, running, matched);
         if replies.send(Reply::View(state)).is_err() {
             break;
@@ -1441,58 +1437,11 @@ mod stitch {
         }
     }
 
-    #[test]
-    fn matching_requires_a_clear_winner() {
-        let pick = |costs: &[f32]| best_match(costs.iter().copied().enumerate());
-        assert_eq!(pick(&[f32::INFINITY, MAX_ERROR]), Some(1));
-        assert_eq!(pick(&[MAX_ERROR + 0.1]), None);
-        assert_eq!(pick(&[1., 1.]), None);
-        assert_eq!(pick(&[1., 2.3]), None);
-        assert_eq!(pick(&[2.4, 1., 3.]), Some(1));
-    }
-
-    #[test]
-    fn scroll_size_limits() {
-        for limit in [16_384, 32_768, 49_152] {
-            assert_eq!(check_size(1024, limit, limit), Ok(limit));
-            assert_eq!(check_size(2048, limit / 2, limit), Ok(limit / 2));
-            assert_eq!(check_size(limit + 1, 1, limit), Err(LIMIT_REACHED));
-            assert_eq!(check_size(1, limit + 1, limit), Err(LIMIT_REACHED));
-            assert_eq!(check_size(limit, 1025, limit), Err(LIMIT_REACHED));
-        }
-    }
-
-    #[test]
-    fn scroll_relocate_and_crop_on_both_axes() {
-        let page = RgbaImage::from_fn(240, 240, |x, y| {
-            xcap::image::Rgba([(x * y) as u8, (17 * x + 13 * y) as u8, y as u8, 255])
-        });
-        for horizontal in [false, true] {
-            let frame = |start| section(&page, start, 96, horizontal);
-            let narrow = |start| section(&frame(start), 0, 96, !horizontal);
-            let mut capped = Stitcher::new(narrow(48), horizontal, 32, 120).unwrap();
-            assert_eq!(capped.push(narrow(96)), Err(LIMIT_REACHED));
-            assert_eq!(capped.image(), narrow(48));
-
-            let mut s = Stitcher::new(frame(48), horizontal, 32, 240).unwrap();
-            // 从末尾跳回首帧时没有相邻重叠，必须依靠全局定位。
-            for start in [96, 144, 48, 0] {
-                s.push(frame(start)).unwrap();
-            }
-            assert_eq!(s.image(), page);
-            assert_eq!(s.take_preview().unwrap(), page);
-
-            s.push(frame(24)).unwrap();
-            assert!(s.take_preview().is_none());
-            s.crop(true);
-            assert_eq!(s.position(), 0);
-            assert_eq!(s.image(), section(&page, 24, 216, horizontal));
-            s.crop(false);
-            assert_eq!(s.image(), frame(24));
-            assert_eq!(s.take_preview().unwrap(), frame(24));
-            s.crop(true);
-            s.crop(false);
-            assert!(s.take_preview().is_none());
-        }
-    }
+    #[cfg(test)]
+    #[path = "tests/stitch.rs"]
+    mod tests;
 }
+
+#[cfg(test)]
+#[path = "scroll/tests/scroll.rs"]
+mod tests;

@@ -31,6 +31,8 @@ pub(crate) fn configure_window(window: &slint::Window, through: bool) -> Result<
 
 // 显示器只在采集线程内获取和使用。
 pub(crate) struct Source {
+    #[cfg(windows)]
+    hdr: Option<crate::record_native::hdr::HdrCapture>,
     monitor: Monitor,
     screen: (u32, u32),
     crop: [u32; 4],
@@ -44,6 +46,12 @@ impl Source {
             .ok_or("找不到原截图显示器")?;
 
         Ok(Self {
+            #[cfg(windows)]
+            hdr: crate::record_native::hdr::HdrCapture::open(
+                (monitor.x()?, monitor.y()?),
+                screen,
+                crop,
+            ),
             monitor,
             screen,
             crop,
@@ -57,6 +65,9 @@ impl Source {
         // Windows 直接读取选区。
         #[cfg(target_os = "windows")]
         let frame = {
+            if let Some(source) = &self.hdr {
+                return source.capture();
+            }
             if (self.monitor.width()?, self.monitor.height()?) != self.screen {
                 return Err("显示器尺寸已改变".into());
             }

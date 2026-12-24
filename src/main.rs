@@ -56,7 +56,7 @@ fn main() -> Result<()> {
 
     // 单实例检查，整个运行期间保持文件锁
     let Some(_instance_lock) = single_instance()? else {
-        notify("UTools", "程序已在运行，请通过系统托盘访问");
+        notify("ZhuoQue", "程序已在运行，请通过系统托盘访问");
         return Ok(());
     };
     let pins = pin::Manager::new()?;
@@ -127,11 +127,11 @@ fn init_notification() -> Result<()> {
 
     // 注册通知应用身份
     let (key, _) = RegKey::predef(HKEY_CURRENT_USER)
-        .create_subkey(r"Software\Classes\AppUserModelId\UTools.Desktop")?;
+        .create_subkey(r"Software\Classes\AppUserModelId\ZhuoQue.Desktop")?;
 
     // 使用 REG_EXPAND_SZ 而不是 REG_SZ
     for (name, value) in [
-        ("DisplayName", "UTools".to_string()),
+        ("DisplayName", "ZhuoQue".to_string()),
         ("IconUri", icon.to_string_lossy().into_owned()),
     ] {
         key.set_raw_value(
@@ -153,22 +153,22 @@ fn init_notification() -> Result<()> {
     Ok(())
 }
 
-// 确保同一用户只能运行一个 UTools 实例
+// 确保同一用户只能运行一个 ZhuoQue 实例
 fn single_instance() -> Result<Option<std::fs::File>> {
     use std::fs::{OpenOptions, TryLockError};
     use std::path::PathBuf;
 
     #[cfg(target_os = "windows")]
     let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("无法获取 LOCALAPPDATA")?)
-        .join("UTools");
+        .join("ZhuoQue");
 
     #[cfg(target_os = "macos")]
     let dir = PathBuf::from(std::env::var_os("HOME").ok_or("无法获取 HOME")?)
-        .join("Library/Application Support/UTools");
+        .join("Library/Application Support/ZhuoQue");
 
     #[cfg(target_os = "linux")]
     let dir =
-        PathBuf::from(std::env::var_os("HOME").ok_or("无法获取 HOME")?).join(".local/share/UTools");
+        PathBuf::from(std::env::var_os("HOME").ok_or("无法获取 HOME")?).join(".local/share/ZhuoQue");
 
     std::fs::create_dir_all(&dir)?;
 

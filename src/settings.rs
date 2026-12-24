@@ -1,4 +1,4 @@
-use crate::utils::{focus_window, notify};
+use crate::utils::{focus_window, notify, notify_error};
 use crate::{AppTray, Capture, Result, Settings, Theme};
 
 use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
@@ -11,6 +11,8 @@ use std::{
     path::{Path, PathBuf},
     rc::Rc,
 };
+#[cfg(windows)]
+use winit::platform::windows::WindowExtWindows;
 use winit::{
     event::{ElementState, MouseButton, WindowEvent},
     keyboard::{KeyCode, ModifiersState, PhysicalKey},
@@ -45,21 +47,98 @@ pub fn prompt(
 fn enable(_ui: &impl ComponentHandle, _on: bool) {
     #[cfg(windows)]
     {
-        use winit::platform::windows::WindowExtWindows;
         _ui.window().with_winit_window(|w| w.set_enable(_on));
     }
 }
 
-async fn show_settings(ui: &Settings) -> Result<()> {
+// 文件对话框仍排除全局鼠标。只有配置导入保留独立任务栏入口。
+#[cfg(not(windows))]
+pub(crate) fn file_dialog(
+    _import: bool,
+    show: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    show()
+}
+#[cfg(windows)]
+pub(crate) fn file_dialog(import: bool, show: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf> {
+    use std::ptr::null_mut;
+    use windows_sys::Win32::{
+        Foundation::*, System::Threading::GetCurrentThreadId, UI::WindowsAndMessaging::*,
+    };
+    unsafe extern "system" fn init<const IMPORT: bool>(
+        code: i32,
+        wp: WPARAM,
+        lp: LPARAM,
+    ) -> LRESULT {
+        unsafe {
+            if code == HC_ACTION as i32 {
+                let msg = &*(lp as *const CWPSTRUCT);
+                let h = msg.hwnd;
+                if msg.message == WM_INITDIALOG && GetAncestor(h, GA_ROOT) == h {
+                    crate::utils::exclude_global_mouse(windows::Win32::Foundation::HWND(h));
+                    let style = GetWindowLongW(h, GWL_EXSTYLE) as u32;
+                    SetWindowLongW(
+                        h,
+                        GWL_EXSTYLE,
+                        (if IMPORT {
+                            (style & !WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW
+                        } else {
+                            (style & !WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW
+                        }) as i32,
+                    );
+                }
+            }
+            CallNextHookEx(null_mut(), code, wp, lp)
+        }
+    }
+    let hook = unsafe {
+        SetWindowsHookExW(
+            WH_CALLWNDPROC,
+            Some(if import { init::<true> } else { init::<false> }),
+            null_mut(),
+            GetCurrentThreadId(),
+        )
+    };
+    let path = show();
+    if !hook.is_null() {
+        unsafe { UnhookWindowsHookEx(hook) };
+    }
+    path
+}
+
+// 以当前窗口中心和用户调整过的尺寸为基准，避开旧的最小、最大尺寸限制。
+fn resize_settings(ui: &Settings, ratio: f32) {
+    let window = ui.window();
+    if window.is_maximized() || !window.is_visible() {
+        return;
+    }
+    let size = window.size();
+    let scaled = |n: u32| (n as f32 * ratio).round() as u32;
+    let target = slint::PhysicalSize::new(scaled(size.width), scaled(size.height));
+    let mut pos = window.position();
+    pos.x += (size.width as i32 - target.width as i32) / 2;
+    pos.y += (size.height as i32 - target.height as i32) / 2;
+    let weak = ui.as_weak();
+    // Slint 通过零延时任务更新原生窗口约束，同一时刻的任务不保证先后顺序。
+    slint::Timer::single_shot(std::time::Duration::from_millis(1), move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let window = ui.window();
+        window.with_winit_window(|w| {
+            if let Some(area) = crate::utils::work_area(w, window.position()) {
+                window.set_position(crate::utils::fit_position(pos, target, area));
+            }
+        });
+        window.set_size(target);
+    });
+}
+
+pub(crate) async fn show_window(ui: &impl ComponentHandle) -> Result<()> {
     let window = ui.window();
     let w = window.winit_window().await?;
     crate::utils::center_window(window, &w);
     ui.show()?;
     #[cfg(windows)]
-    {
-        use winit::platform::windows::WindowExtWindows;
-        w.set_skip_taskbar(false);
-    }
+    w.set_skip_taskbar(false);
     Ok(())
 }
 
@@ -71,55 +150,72 @@ fn show_child(
     // 显示后只由 Slint 持有弹窗，关闭时释放窗口和所有回调。
     slint::spawn_local(async move {
         let window = d.window();
-        let result = window.winit_window().await.and_then(|_native| {
+        let result = window.winit_window().await.and_then(|native| {
+            let parent = owner
+                .and_then(|w| w.upgrade())
+                .filter(|ui| ui.window().is_visible() && !ui.window().is_minimized());
             #[cfg(windows)]
-            crate::utils::prepare_tool_window(&_native);
-            let parent = owner.and_then(|w| w.upgrade());
+            let settings_dialog = parent.as_ref().is_some_and(|p| {
+                let owner = p as &dyn std::any::Any;
+                owner.is::<Settings>() || owner.is::<crate::PinHistory>()
+            });
+            #[cfg(windows)]
+            if settings_dialog {
+                if let Ok(hwnd) = crate::utils::win32_handle(&native) {
+                    crate::utils::exclude_global_mouse(hwnd);
+                }
+            } else {
+                crate::utils::prepare_tool_window(&native);
+            }
+            crate::utils::center_dialog(
+                window,
+                &native,
+                parent.as_ref().map(ComponentHandle::window),
+            );
             if let Some(ui) = &parent {
                 let weak = ui.as_weak();
                 window.on_close_requested(move || {
                     if let Some(ui) = weak.upgrade() {
                         enable(&ui, true);
-                        focus_window(ui.window());
+                        if ui.window().is_visible() && !ui.window().is_minimized() {
+                            focus_window(ui.window());
+                        }
                     }
                     slint::CloseRequestResponse::HideWindow
                 });
-                let origin = ui.window().position();
-                let size = ui.window().size();
-                let child = window.size();
-                let mut pos = slint::PhysicalPosition::new(
-                    origin.x + (size.width as i32 - child.width as i32) / 2,
-                    origin.y + (size.height as i32 - child.height as i32) / 2,
-                );
-                if let Some(area) = crate::utils::work_area(&_native, origin) {
-                    pos = crate::utils::fit_position(pos, child, area);
-                }
-                window.set_position(pos);
             }
             d.show()?;
+            #[cfg(windows)]
+            if settings_dialog {
+                native.set_skip_taskbar(false);
+            }
             if let Some(ui) = &parent {
                 enable(ui, false);
             }
             focus_window(window);
             Ok(())
         });
-        if let Err(e) = result {
-            notify("打开弹窗失败", &e.to_string());
-        }
+        notify_error("打开弹窗失败", result);
     })?;
     Ok(())
 }
 
+#[cfg(windows)]
+mod data;
 mod gestures;
 #[cfg(windows)]
 pub mod input;
 mod keys;
+#[cfg(windows)]
+pub(crate) mod kvm;
 use keys::{Bindings, Shortcuts};
 
 // Slint 的全局属性按窗口实例化，所有窗口绑定同一份外观数据。
 thread_local! {
-    static APPEARANCE: ModelRc<i32> = ModelRc::from([0, 0]);
+    static APPEARANCE: ModelRc<i32> = ModelRc::from([0, 0, 100]);
     #[cfg(target_os = "windows")]
+    static OWNER: RefCell<std::rc::Weak<Manager>> = RefCell::default();
+    #[cfg(windows)]
     static EDITOR: RefCell<std::rc::Weak<Manager>> = RefCell::default();
 }
 
@@ -146,11 +242,15 @@ pub(crate) fn tool_menu() -> Result<crate::ToolMenu> {
     Ok(menu)
 }
 
+const UI_SCALES: [u8; 6] = [80, 90, 100, 110, 125, 150];
+const PREVIEW_FPS: [u8; 4] = [5, 10, 15, 30];
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Config {
     mode: u8,
     accent: u8,
+    ui_scale: u8,
     autostart: bool,
     admin: bool,
     guides: bool,
@@ -168,6 +268,7 @@ struct Config {
     pin_history: u8,
     scroll_level: u8,
     scroll_limit: u8,
+    scroll_preview_fps: u8,
     mouse: crate::mouse::Config,
     hotkeys: Vec<crate::mouse::Action>,
     #[serde(deserialize_with = "read_shortcuts")]
@@ -175,7 +276,7 @@ struct Config {
 }
 
 // 保留截图快捷键原有下标，新增的全局快捷键追加到末尾。
-const SHORTCUTS: [&str; 14] = [
+const SHORTCUTS: [&str; 16] = [
     "F1",
     "F2",
     "Shift+F2",
@@ -190,6 +291,8 @@ const SHORTCUTS: [&str; 14] = [
     "Ctrl+Enter",
     "Alt",
     "F4",
+    "Shift+F3",
+    "Shift+F1",
 ];
 
 fn default_snap() -> u8 {
@@ -209,6 +312,7 @@ impl Default for Config {
         Self {
             mode: 0,
             accent: 0,
+            ui_scale: 100,
             autostart: false,
             admin: true,
             guides: true,
@@ -219,6 +323,7 @@ impl Default for Config {
             pin_history: 100,
             scroll_level: 1,
             scroll_limit: 1,
+            scroll_preview_fps: 15,
             mouse: Default::default(),
             hotkeys: vec![],
             shortcuts: SHORTCUTS.map(str::to_owned),
@@ -347,32 +452,47 @@ fn read_shortcuts<'de, D: serde::Deserializer<'de>>(
     if keys.len() == keys::SLOW {
         keys.push(SHORTCUTS[keys::SLOW].into());
     }
-    if keys.len() == keys::ZONE {
-        keys.push(String::new());
+    if (keys::ZONE..SHORTCUTS.len()).contains(&keys.len()) {
+        keys.resize(SHORTCUTS.len(), String::new());
     }
     keys.try_into()
         .map_err(|_| serde::de::Error::custom("快捷键数量无效"))
 }
 
 impl Config {
-    fn apply_appearance(&self) {
+    fn apply_appearance(&self) -> Option<f32> {
         APPEARANCE.with(|model| {
+            let previous = model.row_data(2).unwrap();
+            let scale = i32::from(self.ui_scale);
             model.set_row_data(0, self.mode.into());
             model.set_row_data(1, self.accent.into());
-        });
+            (scale != previous).then(|| {
+                model.set_row_data(2, scale);
+                scale as f32 / previous as f32
+            })
+        })
     }
 
     fn read(path: &Path) -> Result<Self> {
-        let mut config: Self = serde_json::from_reader(fs::File::open(path)?)?;
+        Self::validate(serde_json::from_reader(fs::File::open(path)?)?)
+    }
+
+    fn validate(mut config: Self) -> Result<Self> {
         if config.mode > 2 || config.accent > 6 {
             return Err("无效的主题配置".into());
         }
-        if config.scroll_level > 2 || config.scroll_limit > 2 {
+        if !UI_SCALES.contains(&config.ui_scale) {
+            return Err("无效的 UI 大小".into());
+        }
+        if config.scroll_level > 2
+            || config.scroll_limit > 2
+            || !PREVIEW_FPS.contains(&config.scroll_preview_fps)
+        {
             return Err("长截图档位无效".into());
         }
         if !(1..=6).contains(&config.ocr_threads)
             || !(10..=200).contains(&config.pin_history)
-            || config.pin_history % 5 != 0
+            || !config.pin_history.is_multiple_of(5)
         {
             return Err("OCR 线程数或贴图记录数量无效".into());
         }
@@ -382,14 +502,83 @@ impl Config {
     }
 
     fn write(&self, path: &Path) -> Result<()> {
-        let mut temp = tempfile::NamedTempFile::new_in(path.parent().ok_or("无法获取配置目录")?)?;
-        serde_json::to_writer_pretty(&mut temp, self)?;
-        temp.persist(path)?;
-        Ok(())
+        write_json(path, self)
+    }
+
+    fn fields(&self) -> Result<Fields> {
+        let serde_json::Value::Object(fields) = serde_json::to_value(self)? else {
+            unreachable!()
+        };
+        Ok(fields)
     }
 }
 
+type Fields = serde_json::Map<String, serde_json::Value>;
+
+// “其它功能”的拖拽区和屏幕边缘动作也存放在 mouse 下，迁移时归入软件配置。
+fn select_fields(fields: &mut Fields, mut include: impl FnMut(usize) -> bool) {
+    fields.retain(|name, value| match (name.as_str(), value) {
+        ("shortcuts", _) => include(0),
+        ("mouse", serde_json::Value::Object(mouse)) => {
+            mouse.retain(|key, _| {
+                include(if key == "triggers" || key.starts_with("zone_") {
+                    3
+                } else {
+                    1
+                })
+            });
+            !mouse.is_empty()
+        }
+        ("mouse", _) => include(1),
+        ("hotkeys", _) => include(2),
+        _ => include(3),
+    });
+}
+
+fn merge_fields(mut current: Fields, mut incoming: Fields) -> Result<Config> {
+    if let Some(legacy) = incoming.remove("ocr_low_cpu") {
+        incoming.entry("ocr_threads").or_insert(legacy);
+    }
+    if let Some(serde_json::Value::Object(mouse)) = incoming.get_mut("mouse")
+        && let Some(serde_json::Value::Object(base)) = current.get_mut("mouse")
+    {
+        base.append(mouse);
+        incoming.remove("mouse");
+    }
+    current.append(&mut incoming);
+    Config::validate(serde_json::from_value(current.into())?)
+}
+
+fn write_json(path: &Path, data: &impl Serialize) -> Result<()> {
+    let mut temp = tempfile::NamedTempFile::new_in(path.parent().ok_or("无法获取配置目录")?)?;
+    serde_json::to_writer_pretty(&mut temp, data)?;
+    temp.persist(path)?;
+    Ok(())
+}
+
+fn transfer_path(ui: &Settings, import: bool) -> Option<PathBuf> {
+    let dialog = rfd::FileDialog::new().add_filter("ZhuoQue 配置", &["json"]);
+    ui.window()
+        .with_winit_window(|w| {
+            let dialog = dialog.set_parent(w);
+            let show = || {
+                if import {
+                    dialog.set_title("导入配置").pick_file()
+                } else {
+                    dialog
+                        .set_title("导出配置")
+                        .set_file_name("ZhuoQue.json")
+                        .save_file()
+                }
+            };
+            file_dialog(import, show)
+        })
+        .flatten()
+}
+
 pub(crate) struct Manager {
+    #[cfg(windows)]
+    kvm: RefCell<Option<Rc<kvm::Session>>>,
     #[cfg(windows)]
     helper: RefCell<Option<input::Helper>>,
     #[cfg(windows)]
@@ -418,8 +607,8 @@ fn load() -> Result<(PathBuf, Config)> {
             Config::default()
         })
     };
-    if save && let Err(e) = config.write(&path) {
-        notify("保存配置失败", &e.to_string());
+    if save {
+        notify_error("保存配置失败", config.write(&path));
     }
     Ok((path, config))
 }
@@ -432,11 +621,24 @@ pub fn init(
     let (path, config) = load()?;
     crate::ocr::set_threads(config.ocr_threads);
     pins.set_history_limit(config.pin_history.into())?;
+    let manager = create_manager(tray.as_weak(), capture.as_weak(), pins, path, config)?;
+    bind_app(tray, capture, manager)
+}
+
+fn create_manager(
+    _tray: slint::Weak<AppTray>,
+    capture: slint::Weak<Capture>,
+    pins: Rc<crate::pin::Manager>,
+    path: PathBuf,
+    config: Config,
+) -> Result<Rc<Manager>> {
     let manager = Rc::new(Manager {
+        #[cfg(windows)]
+        kvm: RefCell::default(),
         #[cfg(windows)]
         helper: RefCell::default(),
         #[cfg(windows)]
-        tray: tray.as_weak(),
+        tray: _tray,
         #[cfg(windows)]
         listener: RefCell::default(),
         pins,
@@ -444,11 +646,17 @@ pub fn init(
         path,
         config: RefCell::new(config),
         keys: RefCell::new(Bindings::new()?),
-        capture: capture.as_weak(),
+        capture,
         window: RefCell::default(),
         recording: RefCell::default(),
         mods: Cell::default(),
     });
+    #[cfg(windows)]
+    OWNER.set(Rc::downgrade(&manager));
+    Ok(manager)
+}
+
+fn bind_app(tray: &AppTray, capture: &Capture, manager: Rc<Manager>) -> Result<Rc<Manager>> {
     #[cfg(windows)]
     {
         let m = manager.clone();
@@ -458,6 +666,11 @@ pub fn init(
             let register = ui.as_ref().is_none_or(|w| w.get_editing() < 0);
             m.sync_input(ui.as_ref(), register);
         });
+    }
+    #[cfg(windows)]
+    match data::Data::load() {
+        Ok(data) => kvm::init(&manager, &data.kvm),
+        Err(e) => notify("读取本机数据失败，未开启键鼠共享", &e.to_string()),
     }
     manager.apply(true);
     let conflicts = manager.conflicts(None);
@@ -470,12 +683,37 @@ pub fn init(
         let m = m.clone();
         let weak = ui.as_weak();
         let mut local = keys::CaptureKeys::default();
+        #[cfg(windows)]
+        let mut pointer_moved = false;
         ui.window().on_winit_window_event(move |window, event| {
             if matches!(event, WindowEvent::CursorEntered { .. }) {
                 focus_window(window);
             }
             if local.precision_move(window, event) {
                 return EventResult::PreventDefault;
+            }
+            #[cfg(windows)]
+            match event {
+                WindowEvent::CursorMoved { .. } | WindowEvent::CursorLeft { .. } => {
+                    pointer_moved = true
+                }
+                WindowEvent::RedrawRequested if std::mem::take(&mut pointer_moved) => {
+                    // Slint 按更新区逐块 BitBlt。横竖线和放大镜必须一次提交，避免桌面合成读到半帧。
+                    if let Some(ui) = weak.upgrade()
+                        && ui.get_active_tool() == 0
+                        && (ui.get_show_guides() || (!ui.get_quick() && ui.get_show_magnifier()))
+                        && let Some(Ok(hwnd)) = window.with_winit_window(crate::utils::win32_handle)
+                    {
+                        unsafe {
+                            windows_sys::Win32::Graphics::Gdi::InvalidateRect(
+                                hwnd.0,
+                                std::ptr::null(),
+                                0,
+                            );
+                        }
+                    }
+                }
+                _ => {}
             }
             if let Some(i) = local.action(event, &m.config.borrow().shortcuts)
                 && weak.upgrade().is_some_and(|c| c.invoke_shortcut(i as i32))
@@ -499,6 +737,10 @@ pub fn init(
     let m = manager.clone();
     let weak = tray.as_weak();
     tray.on_hotkey(move |id, down| {
+        #[cfg(windows)]
+        if down && id as u32 == keys::kvm_exit().id() && m.kvm.borrow().is_some() {
+            return kvm::stop(&m, "");
+        }
         let Some(i) = m.keys.borrow_mut().pressed(id as u32, down) else {
             return;
         };
@@ -515,27 +757,52 @@ pub fn init(
         }
     });
     let m = manager.clone();
-    tray.on_settings_request(move || {
-        if let Err(e) = m.open() {
-            notify("打开设置失败", &e.to_string());
+    let last = Cell::new(None::<std::time::Instant>);
+    let icon = tray.as_weak();
+    tray.on_tray_click(move || {
+        #[cfg(windows)]
+        let ms = unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() };
+        #[cfg(not(windows))]
+        let ms = 500u32;
+        let now = std::time::Instant::now();
+        if last
+            .replace(Some(now))
+            .is_some_and(|t| now.duration_since(t) <= std::time::Duration::from_millis(ms.into()))
+        {
+            last.take();
+            if let Some(tray) = icon.upgrade() {
+                tray.invoke_settings_request();
+            }
         }
     });
+    tray.on_settings_request(move || notify_error("打开设置失败", m.open()));
     Ok(manager)
 }
 
 fn builtin(tray: &AppTray, index: usize) {
+    #[cfg(windows)]
+    let _lock = kvm::ScreenLock::acquire();
     match index {
         0 => tray.invoke_capture(false),
         1 => tray.invoke_reopen_last_pin(),
         2 => tray.invoke_close_all_request(),
         3 => tray.invoke_capture(true),
         keys::ZONE => tray.invoke_toggle_zone(),
+        keys::AUDIO => tray.invoke_open_audio(),
+        keys::HISTORY => tray.invoke_show_history(),
         _ => {}
     }
 }
 
 impl Manager {
     fn sync_input(&self, ui: Option<&Settings>, register: bool) {
+        #[cfg(windows)]
+        let register = register
+            && !self
+                .kvm
+                .borrow()
+                .as_ref()
+                .is_some_and(|s| s.suspended.get());
         #[cfg(windows)]
         if register {
             EDITOR.take();
@@ -565,7 +832,7 @@ impl Manager {
 
     fn apply(&self, register: bool) {
         let ui = self.window.borrow().upgrade();
-        self.config.borrow().apply_appearance();
+        let resize_ratio = self.config.borrow().apply_appearance();
         if register {
             self.sync_input(ui.as_ref(), true);
         }
@@ -584,16 +851,21 @@ impl Manager {
             }
         }
         crate::ocr::set_auto_unload(c.ocr_unload);
-        self.zone.configure(&c.mouse);
+        self.zone.configure(&c.mouse, resize_ratio.is_some());
         if let Some(capture) = capture {
             capture.set_show_guides(c.guides);
             capture.set_show_magnifier(c.magnifier);
             capture.set_snap_mode(if cfg!(windows) { c.snap.into() } else { 2 });
             capture.set_scroll_level(c.scroll_level.into());
             capture.set_scroll_limit(c.scroll_limit.into());
+            capture.set_scroll_preview_fps(c.scroll_preview_fps.into());
         }
         if let Some(ui) = ui {
+            if let Some(ratio) = resize_ratio {
+                resize_settings(&ui, ratio);
+            }
             gestures::refresh(&ui, &c);
+            ui.set_ui_size(UI_SCALES.iter().position(|&n| n == c.ui_scale).unwrap() as i32);
             ui.set_autostart(c.autostart);
             ui.set_admin(c.admin);
             ui.set_guides(c.guides);
@@ -608,6 +880,12 @@ impl Manager {
             ui.set_pin_history(c.pin_history.into());
             ui.set_scroll_level(c.scroll_level.into());
             ui.set_scroll_limit(c.scroll_limit.into());
+            ui.set_scroll_preview_index(
+                PREVIEW_FPS
+                    .iter()
+                    .position(|&n| n == c.scroll_preview_fps)
+                    .unwrap() as i32,
+            );
         }
     }
 
@@ -632,24 +910,23 @@ impl Manager {
 
     fn save(&self, mut next: Config, edited: Option<usize>) -> Result<()> {
         let old = self.config.borrow();
-        let register = next.admin != old.admin
-            || edited.is_some()
-            || next.shortcuts != old.shortcuts
-            || next.hotkeys != old.hotkeys
-            || next.mouse.zone_enabled != old.mouse.zone_enabled;
-        if register {
+        let keys_changed = next.shortcuts != old.shortcuts || next.hotkeys != old.hotkeys;
+        if keys_changed {
             next.validate_keys()?;
         }
+        let register = keys_changed
+            || edited.is_some()
+            || next.admin != old.admin
+            || next.mouse.zone_enabled != old.mouse.zone_enabled;
         let startup = next.autostart != old.autostart;
         if startup {
             set_autostart(next.autostart)?;
         }
-        if let Err(e) = next.write(&self.path) {
+        next.write(&self.path).inspect_err(|_| {
             if startup {
                 let _ = set_autostart(old.autostart);
             }
-            return Err(e);
-        }
+        })?;
         let limit = next.pin_history;
         let enabling = next.admin && !old.admin;
         #[cfg(windows)]
@@ -657,6 +934,10 @@ impl Manager {
             next.mouse != old.mouse || next.mode != old.mode || next.accent != old.accent;
         drop(old);
         self.config.replace(next);
+        #[cfg(windows)]
+        if !self.config.borrow().admin && self.kvm.borrow().is_some() {
+            kvm::stop(self, "增强权限兼容已关闭");
+        }
         self.apply(register);
         #[cfg(windows)]
         if !register && mouse_changed {
@@ -678,34 +959,62 @@ impl Manager {
         Ok(())
     }
 
-    fn transfer(&self, import: bool) -> Result<()> {
+    fn transfer(self: &Rc<Self>, import: bool) -> Result<()> {
         let Some(ui) = self.window.borrow().upgrade() else {
             return Ok(());
         };
-        let dialog = rfd::FileDialog::new().add_filter("UTools 配置", &["json"]);
-        let path = ui
-            .window()
-            .with_winit_window(|w| {
-                let dialog = dialog.set_parent(w);
-                if import {
-                    dialog.set_title("导入配置").pick_file()
-                } else {
-                    dialog
-                        .set_title("导出配置")
-                        .set_file_name("UTools.json")
-                        .save_file()
-                }
-            })
-            .flatten();
-        if let Some(path) = path {
-            if import {
-                self.save(Config::read(&path)?, None)?;
-                self.message("导入配置", "配置已导入并生效。");
-            } else {
-                self.config.borrow().write(&path)?;
+        let mut current = self.config.borrow().fields()?;
+        let mut fields = if import {
+            let Some(path) = transfer_path(&ui, true) else {
+                return Ok(());
+            };
+            let data: Fields = serde_json::from_reader(fs::File::open(path)?)?;
+            if let Some(key) = data
+                .keys()
+                .find(|k| !current.contains_key(*k) && *k != "ocr_low_cpu")
+            {
+                return Err(format!("无法识别的配置项「{key}」").into());
             }
+            data
+        } else {
+            std::mem::take(&mut current)
+        };
+        let mut available = [false; 4];
+        select_fields(&mut fields, |i| {
+            available[i] = true;
+            true
+        });
+        if fields.is_empty() {
+            return Err("文件中没有可导入的配置".into());
         }
-        Ok(())
+        let dialog = themed(crate::Prompt::new()?);
+        let action = if import { "导入" } else { "导出" };
+        dialog.set_heading(format!("{action}配置").into());
+        dialog.set_message(format!("选择要{action}的配置").into());
+        dialog.set_accept_label(action.into());
+        dialog.set_available(ModelRc::from(available));
+        dialog.set_selected(ModelRc::from(available));
+        let (weak, parent, m) = (dialog.as_weak(), ui.as_weak(), self.clone());
+        dialog.on_accepted(move || {
+            let (Some(d), Some(ui)) = (weak.upgrade(), parent.upgrade()) else {
+                return;
+            };
+            let selected = d.get_selected();
+            select_fields(&mut fields, |i| selected.row_data(i) == Some(true));
+            let result = if import {
+                merge_fields(std::mem::take(&mut current), std::mem::take(&mut fields))
+                    .and_then(|c| m.save(c, None))
+                    .map(|()| m.message("导入配置", "所选配置已导入并生效。"))
+            } else if let Some(path) = transfer_path(&ui, false) {
+                write_json(&path, &fields)
+            } else {
+                return;
+            };
+            if let Err(e) = result {
+                m.message("配置操作失败", &e.to_string());
+            }
+        });
+        show_child(Some(&ui), dialog)
     }
 
     fn open(self: &Rc<Self>) -> Result<()> {
@@ -718,6 +1027,7 @@ impl Manager {
         // show 只在窗口可见期间持有强引用，关闭时连同控件、回调一起释放。
         let ui = themed(Settings::new()?);
         self.window.replace(ui.as_weak());
+        ui.set_ui_sizes(ModelRc::from(UI_SCALES.map(|n| format!("{n}%").into())));
         ui.set_version(env!("CARGO_PKG_VERSION").into());
         ui.set_windows_features(cfg!(windows));
         let date = chrono::DateTime::from_timestamp(env!("BUILD_TIMESTAMP").parse()?, 0).unwrap();
@@ -749,6 +1059,8 @@ impl Manager {
                 13 => c.mouse.zone_columns = value as u8,
                 14 => c.admin = value != 0,
                 15 => c.scroll_limit = value as u8,
+                16 => c.ui_scale = UI_SCALES[value as usize],
+                17 => c.scroll_preview_fps = PREVIEW_FPS[value as usize],
                 _ => return,
             }
             if let Err(e) = m.save(c, None) {
@@ -762,6 +1074,9 @@ impl Manager {
                 m.message("配置操作失败", &e.to_string());
             }
         });
+        let pins = self.pins.clone();
+        let parent = ui.as_weak();
+        ui.on_clear_history(move || pins.confirm_clear(parent.upgrade().as_ref()));
         let m = self.clone();
         let weak = ui.as_weak();
         ui.on_reset_keys(move || {
@@ -784,13 +1099,13 @@ impl Manager {
 
         #[cfg(windows)]
         crate::update::bind(&ui);
+        #[cfg(windows)]
+        kvm::bind(&ui);
         self.bind_editor(&ui);
         crate::ocr::models::bind(&ui);
         self.bind_gestures(&ui);
         slint::spawn_local(async move {
-            if let Err(e) = show_settings(&ui).await {
-                notify("打开设置失败", &e.to_string());
-            }
+            notify_error("打开设置失败", show_window(&ui).await);
         })?;
         Ok(())
     }
@@ -882,6 +1197,8 @@ impl Manager {
         self.listen_for_keys(ui.window(), false);
         let m = self.clone();
         ui.window().on_close_requested(move || {
+            #[cfg(windows)]
+            kvm::settings_closed(&m);
             let ui = m.window.take().upgrade();
             if ui.is_some_and(|w| w.get_editing() >= 0) {
                 m.sync_input(None, true);
@@ -971,10 +1288,10 @@ fn set_autostart(enabled: bool) -> Result<()> {
         .create_subkey(r"Software\Microsoft\Windows\CurrentVersion\Run")?;
     if enabled {
         run.set_value(
-            "UTools.Desktop",
+            "ZhuoQue.Desktop",
             &format!("\"{}\"", std::env::current_exe()?.display()),
         )?;
-    } else if let Err(e) = run.delete_value("UTools.Desktop")
+    } else if let Err(e) = run.delete_value("ZhuoQue.Desktop")
         && e.kind() != std::io::ErrorKind::NotFound
     {
         return Err(e.into());
@@ -999,8 +1316,8 @@ fn set_autostart(enabled: bool) -> Result<()> {
             .replace('$', r"\\$")
             .replace('`', r"\\`");
         (
-            config.join("autostart/UTools.desktop"),
-            format!("[Desktop Entry]\nType=Application\nName=UTools\nExec=\"{exe}\"\n"),
+            config.join("autostart/ZhuoQue.desktop"),
+            format!("[Desktop Entry]\nType=Application\nName=ZhuoQue\nExec=\"{exe}\"\n"),
         )
     };
     #[cfg(target_os = "macos")]
@@ -1010,9 +1327,9 @@ fn set_autostart(enabled: bool) -> Result<()> {
             .replace('<', "&lt;")
             .replace('>', "&gt;");
         (
-            home.join("Library/LaunchAgents/UTools.Desktop.plist"),
+            home.join("Library/LaunchAgents/ZhuoQue.Desktop.plist"),
             format!(
-                r#"<plist version="1.0"><dict><key>Label</key><string>UTools.Desktop</string>
+                r#"<plist version="1.0"><dict><key>Label</key><string>ZhuoQue.Desktop</string>
          <key>ProgramArguments</key><array><string>{exe}</string></array>
          <key>RunAtLoad</key><true/></dict></plist>"#
             ),
@@ -1030,148 +1347,5 @@ fn set_autostart(enabled: bool) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn round_trip_and_reject_invalid_import() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("settings.json");
-        let mut c = Config {
-            mode: 2,
-            admin: true,
-            magnifier: false,
-            snap: 2,
-            ocr_unload: 3,
-            ocr_threads: 3,
-            pin_history: 65,
-            scroll_level: 2,
-            scroll_limit: 0,
-            ..Config::default()
-        };
-        c.mouse.enabled = false;
-        c.mouse.triggers[6].enabled = true;
-        let mut action = c.mouse.global[0].clone();
-        action.sign = "shift+control+KeyK".into();
-        c.hotkeys.push(action);
-        c.mouse.excluded.push("Code.exe|设置".into());
-        c.mouse.groups.push(crate::mouse::Group {
-            name: "浏览器".into(),
-            apps: vec!["msedge.exe".into()],
-            actions: vec![c.mouse.global[0].clone()],
-        });
-        c.write(&path)?;
-        let copy = Config::read(&path)?;
-        assert!(copy.admin && copy.mouse.zone_enabled);
-        c.hotkeys[0].sign = "Ctrl+Shift+K".into();
-        assert_eq!(serde_json::to_value(copy)?, serde_json::to_value(&c)?);
-        c.scroll_limit = 3;
-        c.write(&path)?;
-        assert!(Config::read(&path).is_err());
-        c.scroll_limit = 1;
-        c.mouse.timeout = 550;
-        c.write(&path)?;
-        assert!(Config::read(&path).is_err());
-        c.mouse.timeout = 600;
-        c.accent = 99;
-        c.write(&path)?;
-        assert!(Config::read(&path).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn disabled_hotkeys_still_reserve_their_combinations() {
-        let mut c = Config::default();
-        c.hotkeys = vec![c.mouse.global[0].clone(); 2];
-        c.hotkeys[0].sign = "Ctrl+Shift+K".into();
-        c.hotkeys[1].enabled = false;
-        for (input, key) in [("ctrl+shift+k", "Ctrl+Shift+K"), ("control+KeyS", "Ctrl+S")] {
-            c.hotkeys[1].sign = input.into();
-            assert_eq!(
-                c.validate_keys().unwrap_err().to_string(),
-                format!("快捷键「{key}」已用于其他操作，请换一个组合。")
-            );
-        }
-    }
-
-    #[test]
-    fn option_modes_and_legacy_switches() {
-        for (value, mode) in [("0", 0), ("1", 1), ("2", 2), ("true", 1), ("false", 2)] {
-            assert_eq!(
-                read_snap(&mut serde_json::Deserializer::from_str(value)).unwrap(),
-                mode
-            );
-        }
-        assert!(read_snap(&mut serde_json::Deserializer::from_str("3")).is_err());
-        for (value, mode) in [
-            ("true", 2),
-            ("false", 3),
-            ("0", 0),
-            ("1", 1),
-            ("2", 2),
-            ("3", 3),
-        ] {
-            assert_eq!(
-                read_ocr_unload(&mut serde_json::Deserializer::from_str(value)).unwrap(),
-                mode
-            );
-        }
-        assert!(read_ocr_unload(&mut serde_json::Deserializer::from_str("4")).is_err());
-    }
-
-    #[test]
-    fn legacy_shortcuts_keep_custom_bindings() -> Result<()> {
-        let defaults = Config::default();
-        let mut old = serde_json::json!({
-            "mode": 0, "accent": 0, "autostart": false, "guides": true, "magnifier": true,
-            "ocr_low_cpu": true, "shortcuts": &SHORTCUTS[..keys::SLOW]
-        });
-        let mut previous: Config = serde_json::from_value(old.clone())?;
-        assert!(previous.admin);
-        previous.validate_keys()?;
-        assert_eq!(previous.snap, 1);
-        assert_eq!(previous.shortcuts, defaults.shortcuts);
-        let mut f4 = old.clone();
-        f4["shortcuts"][0] = "F4".into();
-        let mut custom: Config = serde_json::from_value(f4)?;
-        custom.validate_keys()?;
-        assert_eq!(custom.shortcuts[0], "F4");
-        assert_eq!(custom.shortcuts[keys::ZONE], "Shift+F4");
-        let keys = old["shortcuts"].as_array_mut().unwrap();
-        keys.remove(3);
-        keys[0] = "F3".into();
-        let mut config: Config = serde_json::from_value(old)?;
-        assert_eq!(config.ocr_unload, 2);
-        assert_eq!(config.scroll_limit, 1);
-        assert!(config.hotkeys.is_empty());
-        assert!(config.mouse == defaults.mouse);
-        assert_eq!(config.ocr_threads, 2);
-        assert_eq!(config.pin_history, defaults.pin_history);
-        assert_eq!(config.scroll_level, 1);
-        config.validate_keys()?;
-        assert_eq!(config.shortcuts[0], "F3");
-        assert_eq!(config.shortcuts[3], "Ctrl+F3");
-        assert_eq!(config.shortcuts[4..], SHORTCUTS[4..]);
-        Ok(())
-    }
-
-    #[test]
-    fn shortcuts_require_one_key_and_are_unique_across_groups() {
-        for (index, invalid) in [
-            (0, "control+KeyS"),
-            (0, "Ctrl+Shift"),
-            (0, "Ctrl+A+B"),
-            (0, "Super+X"),
-            (0, "MouseMiddle"),
-            (keys::SLOW, "Shift"),
-        ] {
-            let mut c = Config::default();
-            c.shortcuts[index] = invalid.into();
-            assert!(c.validate_keys().is_err());
-        }
-        let mut c = Config::default();
-        c.shortcuts[0] = "alt+shift+control+KeyK".into();
-        c.validate_keys().unwrap();
-        assert_eq!(c.shortcuts[0], "Ctrl+Shift+Alt+K");
-    }
-}
+#[path = "settings/tests/settings.rs"]
+mod tests;

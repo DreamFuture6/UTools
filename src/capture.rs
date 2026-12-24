@@ -26,11 +26,13 @@ struct Session {
     screens: RefCell<Vec<Rc<Screen>>>,
     pins: Rc<crate::pin::Manager>,
     clipboard: Rc<RefCell<arboard::Clipboard>>,
-    scroll: Rc<crate::scroll::Manager>,
+    scroll: Rc<crate::scroll::Active>,
     #[cfg(windows)]
     recorder: Rc<crate::record::Recorder>,
     ocr: Rc<RefCell<Option<crate::OcrWindow>>>,
     busy: Cell<bool>,
+    #[cfg(windows)]
+    selection: Cell<Option<crate::settings::input::Selection>>,
 }
 
 pub fn init(
@@ -42,29 +44,37 @@ pub fn init(
     let clipboard = Rc::new(RefCell::new(arboard::Clipboard::new()?));
     let session = Rc::new(Session {
         screens: RefCell::default(),
-        scroll: crate::scroll::Manager::new(pins.clone(), clipboard.clone())?,
+        scroll: Rc::default(),
         pins,
         clipboard,
         #[cfg(windows)]
         recorder: Rc::default(),
         ocr: Rc::default(),
         busy: Cell::default(),
+        #[cfg(windows)]
+        selection: Cell::default(),
     });
-    let mut fonts: Vec<_> = slint::fontique_012::shared_collection()
-        .family_names()
-        .map(str::to_owned)
-        .collect();
-    fonts.sort_by_key(|name| name.to_lowercase());
-    fonts.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
-    fonts.insert(0, "默认字体".into());
-    primary.set_font_list(model(fonts.into_iter().map(Into::into)));
-
     bind(primary);
     session
         .screens
         .borrow_mut()
         .push(Screen::new(primary.clone_strong(), &session));
     let bind = Rc::new(bind);
+    #[cfg(windows)]
+    {
+        let recorder = session.recorder.clone();
+        app.set_audio_supported(true);
+        app.on_open_audio(move || {
+            let recorder = recorder.clone();
+            if let Err(e) = slint::spawn_local(async move {
+                if let Err(e) = recorder.open_audio().await {
+                    notify("无法打开录音窗口", &e.to_string());
+                }
+            }) {
+                notify("无法打开录音窗口", &e.to_string());
+            }
+        });
+    }
     app.on_capture(move |quick| {
         if session.busy.get()
             || session
@@ -72,7 +82,7 @@ pub fn init(
                 .borrow()
                 .iter()
                 .any(|s| s.ui.window().is_visible())
-            || session.scroll.is_active()
+            || session.scroll.borrow().is_some()
             || session.ocr.borrow().is_some()
         {
             return;
@@ -83,8 +93,12 @@ pub fn init(
         }
 
         session.busy.set(true);
+        #[cfg(windows)]
+        let selection = crate::settings::input::Selection::begin();
         let (s, bind) = (session.clone(), bind.clone());
         if let Err(e) = slint::spawn_local(async move {
+            #[cfg(windows)]
+            s.selection.set(Some(selection));
             if let Err(e) = s.open(quick, &*bind).await {
                 s.close_others(None);
                 notify("截图失败", &e.to_string());
@@ -117,13 +131,13 @@ impl Session {
             } else {
                 let ui = crate::settings::themed(Capture::new()?);
                 bind(&ui);
-                ui.set_font_list(primary.ui.get_font_list());
                 ui.set_show_guides(primary.ui.get_show_guides());
                 ui.set_show_magnifier(primary.ui.get_show_magnifier());
                 ui.set_snap_mode(primary.ui.get_snap_mode());
                 ui.set_shortcuts(primary.ui.get_shortcuts());
                 ui.set_scroll_level(primary.ui.get_scroll_level());
                 ui.set_scroll_limit(primary.ui.get_scroll_limit());
+                ui.set_scroll_preview_fps(primary.ui.get_scroll_preview_fps());
                 let screen = Screen::new(ui, self);
                 self.screens.borrow_mut().push(screen.clone());
                 screen
@@ -172,6 +186,16 @@ impl Session {
             screen.id.set(monitor.id()?);
             overlay.set_quick(quick);
             overlay.invoke_reset();
+            #[cfg(windows)]
+            let image = match crate::record_native::hdr::HdrCapture::open(
+                (x, y),
+                (width, height),
+                [0, 0, width, height],
+            ) {
+                Some(source) => source.current_frame()?,
+                None => monitor.capture_image()?,
+            };
+            #[cfg(not(windows))]
             let image = monitor.capture_image()?;
             overlay.set_snapshot(image_for_ui(&image));
             screen.editor.replace(Some(Editor::new(image)));
@@ -201,8 +225,13 @@ impl Session {
             s.ui.set_snapshot(Image::default());
             s.ui.set_magnifier_image(Image::default());
             s.editor.take();
+            s.ui.invoke_reset_edit();
             true
         });
+        #[cfg(windows)]
+        if keep.is_none() {
+            self.selection.take();
+        }
     }
 }
 
@@ -214,6 +243,16 @@ impl Screen {
             id: Cell::default(),
         });
         let overlay = &screen.ui;
+        overlay.on_fonts(|| {
+            let mut fonts: Vec<_> = slint::fontique_012::shared_collection()
+                .family_names()
+                .map(str::to_owned)
+                .collect();
+            fonts.sort_by_key(|name| name.to_lowercase());
+            fonts.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+            fonts.insert(0, "默认字体".into());
+            model(fonts.into_iter().map(Into::into))
+        });
         let (owner, weak) = (Rc::downgrade(session), Rc::downgrade(&screen));
         overlay.on_selected_screen(move || {
             if let (Some(session), Some(s)) = (owner.upgrade(), weak.upgrade()) {
@@ -221,50 +260,58 @@ impl Screen {
             }
         });
         let (owner, weak) = (Rc::downgrade(session), Rc::downgrade(&screen));
-        overlay.on_scroll_request(move || {
+        // 长截图和录制均在窗口就绪后才交接选区，启动失败时保留截图和标注。
+        let launch = move |record: Option<bool>| {
             let (Some(session), Some(s)) = (owner.upgrade(), weak.upgrade()) else {
                 return;
             };
             let Some(original) = s.editor.borrow().as_ref().map(|e| e.original.clone()) else {
                 return;
             };
-            let result = session.scroll.start(&s.ui, s.id.get(), &original);
-            match result {
-                Ok(()) => session.close_others(None),
-                Err(e) => notify("无法开始长截图", &e.to_string()),
+            let title = match record {
+                None => "无法开始长截图",
+                Some(true) => "无法打开录音窗口",
+                Some(false) => "无法开始录屏",
+            };
+            if session.busy.replace(true) {
+                return;
             }
-        });
+            let active = session.clone();
+            if let Err(e) = slint::spawn_local(async move {
+                let result = match record {
+                    #[cfg(windows)]
+                    Some(true) => session.recorder.open_audio().await,
+                    #[cfg(windows)]
+                    Some(false) => session.recorder.start(&s.ui, original.dimensions()).await,
+                    _ => {
+                        crate::scroll::Manager::start(
+                            &session.scroll,
+                            session.pins.clone(),
+                            session.clipboard.clone(),
+                            &s.ui,
+                            s.id.get(),
+                            &original,
+                        )
+                        .await
+                    }
+                };
+                session.busy.set(false);
+                match result {
+                    Ok(()) => session.close_others(None),
+                    Err(e) => notify(title, &e.to_string()),
+                }
+            }) {
+                active.busy.set(false);
+                notify(title, &e.to_string());
+            }
+        };
         #[cfg(windows)]
         {
             overlay.set_record_supported(true);
-            let (owner, weak) = (Rc::downgrade(session), Rc::downgrade(&screen));
-            overlay.on_record_request(move |audio| {
-                let (Some(session), Some(s)) = (owner.upgrade(), weak.upgrade()) else {
-                    return;
-                };
-                let Some(size) = s.editor.borrow().as_ref().map(|e| e.frame.dimensions()) else {
-                    return;
-                };
-                let title = if audio {
-                    "无法打开录音窗口"
-                } else {
-                    "无法开始录屏"
-                };
-                if let Err(e) = slint::spawn_local(async move {
-                    let result = if audio {
-                        session.recorder.open_audio().await
-                    } else {
-                        session.recorder.start(&s.ui, size).await
-                    };
-                    match result {
-                        Ok(()) => session.close_others(None),
-                        Err(e) => notify(title, &e.to_string()),
-                    }
-                }) {
-                    notify(title, &e.to_string());
-                }
-            });
+            let launch = launch.clone();
+            overlay.on_record_request(move |audio| launch(Some(audio)));
         }
+        overlay.on_scroll_request(move || launch(None));
         // 放大镜：从冻结截图中读取局部像素
         let weak = Rc::downgrade(&screen);
         overlay.on_sample_pixel(move |u, v| {
@@ -409,3 +456,7 @@ impl Screen {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "capture/tests/capture.rs"]
+mod tests;

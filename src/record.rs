@@ -4,8 +4,8 @@
 
 use crate::record_native::{self, CANCELLED, PAUSED, RUNNING, STOPPED, Spec, player::Player};
 use crate::utils::{
-    capture_bounds, focus_window, local_timestamp, notify, prepare_tool_window, screen_position,
-    win32_handle,
+    capture_bounds, focus_window, local_timestamp, notify, notify_error, prepare_tool_window,
+    screen_position, win32_handle,
 };
 use crate::{Capture, RecordOverlay, RecordToolbar, Result, ToolMenu};
 use slint::winit_030::WinitWindowAccessor;
@@ -51,12 +51,10 @@ impl Recorder {
 
         let manager = Manager::new(Rc::downgrade(self), capture, screen)?;
         self.active.replace(Some(manager.clone()));
-        if let Err(e) = manager.start(capture).await {
+        manager.start(capture).await.inspect_err(|_| {
             manager.close();
             let _ = capture.show();
-            return Err(e);
-        }
-        Ok(())
+        })
     }
 }
 
@@ -109,7 +107,7 @@ impl Manager {
             crop,
             scale: capture.window().scale_factor(),
             cache: tempfile::Builder::new()
-                .prefix("utools-record-")
+                .prefix("zhuoque-record-")
                 .tempdir()?,
             control: Arc::new(AtomicU8::new(RUNNING)),
             elapsed_ms: Arc::default(),
@@ -118,12 +116,14 @@ impl Manager {
             _platform: record_native::MfPlatform::new()?,
         });
 
+        let unit = capture.global::<crate::Theme>().get_unit();
+        m.bar.global::<crate::Theme>().set_unit(unit);
+        m.menu.global::<crate::Theme>().set_unit(unit);
+
         let weak = Rc::downgrade(&m);
         m.bar.on_action(move |action| {
-            if let Some(m) = weak.upgrade()
-                && let Err(e) = m.action(action)
-            {
-                notify("录屏操作失败", &e.to_string());
+            if let Some(m) = weak.upgrade() {
+                notify_error("录屏操作失败", m.action(action));
             }
         });
 
@@ -133,9 +133,7 @@ impl Manager {
                 m.menu.set_menu_width(width);
                 m.menu.set_model(options);
                 m.menu.set_current_index(selected);
-                if let Err(e) = m.open_menu(x) {
-                    notify("无法显示录屏选项", &e.to_string());
-                }
+                notify_error("无法显示录屏选项", m.open_menu(x));
             }
         });
 
@@ -153,10 +151,8 @@ impl Manager {
 
         let weak = Rc::downgrade(&m);
         m.bar.on_play_toggle(move || {
-            if let Some(m) = weak.upgrade()
-                && let Err(e) = m.play_toggle()
-            {
-                notify("播放失败", &e.to_string());
+            if let Some(m) = weak.upgrade() {
+                notify_error("播放失败", m.play_toggle());
             }
         });
 
@@ -351,7 +347,7 @@ impl Manager {
                 self.control.store(RUNNING, Relaxed);
                 let control = self.control.clone();
                 let elapsed = self.elapsed_ms.clone();
-                self.spawn("utools-record", move |path| {
+                self.spawn("zhuoque-record", move |path| {
                     Reply::Recorded(
                         record_native::record(spec, path, &control, &elapsed)
                             .map_err(|e| e.to_string()),
@@ -401,9 +397,7 @@ impl Manager {
 
         match reply {
             Reply::Recorded(Ok(Some(duration))) => {
-                if let Err(e) = self.open_preview(duration) {
-                    notify("视频预览失败", &e.to_string());
-                }
+                notify_error("视频预览失败", self.open_preview(duration))
             }
             Reply::Recorded(Ok(None)) => {
                 if let Err(e) = self.prepare() {
@@ -542,7 +536,7 @@ impl Manager {
             return Ok(());
         };
 
-        self.spawn("utools-video-export", move |source| {
+        self.spawn("zhuoque-video-export", move |source| {
             Reply::Exported(
                 record_native::export_video(source, &destination, start, end, quality, speed)
                     .map_err(|e| e.to_string()),
@@ -589,14 +583,13 @@ fn save_dialog(
     filter: &str,
     extension: &str,
 ) -> Result<Option<std::path::PathBuf>> {
-    let Some(mut path) = window
+    let dialog = window
         .with_winit_window(|w| rfd::FileDialog::new().set_parent(w))
         .unwrap_or_default()
         .set_title(title)
         .add_filter(filter, &[extension])
-        .set_file_name(format!("record_{}.{extension}", local_timestamp()))
-        .save_file()
-    else {
+        .set_file_name(format!("record_{}.{extension}", local_timestamp()));
+    let Some(mut path) = crate::settings::file_dialog(false, || dialog.save_file()) else {
         return Ok(None);
     };
 

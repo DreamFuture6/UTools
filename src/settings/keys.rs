@@ -14,6 +14,8 @@ pub const PIN: usize = 6;
 const FORMAT: usize = 9;
 pub const SLOW: usize = 12;
 pub const ZONE: usize = 13;
+pub const AUDIO: usize = 14;
+pub const HISTORY: usize = 15;
 pub type Shortcuts = [String; SHORTCUTS.len()];
 
 pub fn modifier_name(key: PhysicalKey) -> Option<&'static str> {
@@ -73,12 +75,13 @@ fn normalize(name: &str) -> Result<String> {
 
 impl super::Config {
     pub(super) fn validate_keys(&mut self) -> Result<()> {
-        let migrate = self.shortcuts[ZONE].is_empty();
+        let mut missing = Vec::new();
         let mut used =
             std::collections::HashSet::with_capacity(SHORTCUTS.len() + self.hotkeys.len());
         let duplicate = |key: &str| format!("快捷键「{key}」已用于其他操作，请换一个组合。");
         for (i, key) in self.shortcuts.iter_mut().enumerate() {
-            if migrate && i == ZONE {
+            if i >= ZONE && key.is_empty() {
+                missing.push((i, key));
                 continue;
             }
             let special = matches!(i, PIN | FORMAT) && *key == SHORTCUTS[i]
@@ -110,12 +113,17 @@ impl super::Config {
                 return Err("热键不能发送自身的组合键".into());
             }
         }
-        // 老配置可能已经将 F4 分配给其它快捷键或自定义全局热键。
-        if migrate {
-            self.shortcuts[ZONE] = [SHORTCUTS[ZONE], "Shift+F4", "Ctrl+Shift+F4", "Shift+Alt+F4"]
-                .into_iter()
+        // 老配置中已有的软件快捷键和自定义热键优先。
+        for (i, key) in missing {
+            let alternatives = match i {
+                ZONE => ["Shift+F4", "Ctrl+Shift+F4", "Shift+Alt+F4"],
+                AUDIO => ["Ctrl+Shift+F3", "Shift+Alt+F3", "Ctrl+Shift+Alt+F3"],
+                _ => ["Ctrl+Shift+F1", "Shift+Alt+F1", "Ctrl+Shift+Alt+F1"],
+            };
+            *key = std::iter::once(SHORTCUTS[i])
+                .chain(alternatives)
                 .find(|k| !used.contains(k))
-                .ok_or("拖拽区快捷键已被占用")?
+                .ok_or_else(|| format!("快捷键 {} 及其组合已被占用", SHORTCUTS[i]))?
                 .into();
         }
         Ok(())
@@ -146,7 +154,27 @@ pub struct Bindings {
     pub conflicts: Vec<bool>,
 }
 
+#[cfg(windows)]
+pub(super) fn kvm_exit() -> HotKey {
+    HotKey::new(
+        Some(Modifiers::CONTROL | Modifiers::SHIFT | Modifiers::ALT),
+        Code::KeyQ,
+    )
+}
+
 impl Bindings {
+    #[cfg(windows)]
+    pub(super) fn kvm_shortcut(&self, enabled: bool) -> Result<()> {
+        if enabled {
+            self.manager
+                .register(kvm_exit())
+                .map_err(|_| "退出快捷键 Shift+Ctrl+Alt+Q 已被占用")?;
+        } else {
+            self.manager.unregister(kvm_exit())?;
+        }
+        Ok(())
+    }
+
     pub fn new() -> Result<Self> {
         Ok(Self {
             manager: GlobalHotKeyManager::new()?,
@@ -172,7 +200,7 @@ impl Bindings {
                 .map(|a| (cfg!(windows) && a.enabled).then_some(&a.sign)),
         );
         for (i, name) in names.enumerate() {
-            if i == ZONE && !c.mouse.zone_enabled {
+            if i == ZONE && !c.mouse.zone_enabled || i == AUDIO && !cfg!(windows) {
                 continue;
             }
             let local = (GLOBAL..ZONE).contains(&i);
@@ -225,14 +253,6 @@ fn fifth(delta: i32, remainder: &mut i32) -> i32 {
     let total = delta + *remainder;
     *remainder = total % 5;
     total / 5
-}
-
-#[test]
-fn precision_preserves_small_movements() {
-    let mut remainder = 0;
-    assert_eq!((0..15).map(|_| fifth(1, &mut remainder)).sum::<i32>(), 3);
-    assert_eq!(fifth(-9, &mut remainder), -1);
-    assert_eq!(fifth(-1, &mut remainder), -1);
 }
 
 impl CaptureKeys {
@@ -327,3 +347,7 @@ impl CaptureKeys {
         None
     }
 }
+
+#[cfg(test)]
+#[path = "tests/keys.rs"]
+mod tests;

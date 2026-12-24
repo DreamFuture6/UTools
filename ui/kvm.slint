@@ -1,0 +1,397 @@
+import { SettingRow, ComboRow, NumberRow, Switch, ActionButton, Label, Hint, ClickArea } from "settings-controls.slint";
+import { DeleteButton } from "mouse.slint";
+import { ToolButton } from "controls.slint";
+import { Theme } from "theme.slint";
+
+export struct KvmDevice {
+    name: string, system: string, ip: string, can-connect: bool, desk: int,
+}
+
+export struct KvmTile {
+    x: float, y: float, w: float, h: float, device: KvmDevice, moves-with: [bool],
+}
+
+export global Kvm {
+    in property <bool> sender;
+    in-out property <string> peer;
+    in-out property <string> input;
+    in property <string> addresses;
+    in property <int> count;
+    in property <int> limit;
+    in property <[KvmDevice]> devices;
+    in property <[string]> rates;
+    in property <int> rate;
+    in property <int> clipboard-mb;
+    callback set-clipboard-limit(int);
+    in property <int> stage;
+    out property <bool> idle: stage == 0;
+    out property <bool> needs-code: stage == 2;
+    out property <bool> connected: stage == 4;
+    in property <string> status;
+    in property <string> code;
+    in property <[KvmTile]> tiles;
+    callback refresh();
+    callback listen();
+    pure callback valid-peer(string) -> bool;
+    callback start(bool);
+    callback confirm-code(string);
+    callback stop();
+    pure callback edit-input(string, string, bool) -> string;
+    callback paste-peer();
+    callback select-role(bool);
+    callback set-rate-index(int);
+    callback forget(int);
+    callback connect(int, bool);
+    callback cancel();
+    callback place(int, float, float, bool);
+}
+
+// 直接接收按键，地址和配对码均不创建输入法上下文。
+component PairInput inherits FocusScope {
+    in property <bool> address;
+    in-out property <string> text;
+    callback accepted();
+    width: (address ? 146 : 138) * Theme.unit;
+    height: 32 * Theme.unit;
+    init => { if !root.address { self.focus(); } }
+    key-pressed(e) => {
+        if e.text == Key.Return { root.accepted(); return accept; }
+        if root.address && e.modifiers.control && (e.text == "v" || e.text == "V") {
+            Kvm.paste-peer();
+            return accept;
+        }
+        if e.text == Key.Tab || e.modifiers.control || e.modifiers.alt { return reject; }
+        if e.text == Key.Delete { root.text = ""; }
+        else if e.text == Key.Backspace { root.text = Kvm.edit-input(root.text, "", root.address); }
+        else if e.text != "" { root.text = Kvm.edit-input(root.text, e.text, root.address); }
+        return accept;
+    }
+    Rectangle {
+        border-radius: 4 * Theme.unit;
+        border-width: 1px;
+        border-color: root.has-focus ? Theme.accent : Theme.border;
+        background: Theme.surface;
+        Label {
+            property <bool> placeholder: root.address && root.text == "";
+            text: self.placeholder ? "192.168.1.2" : root.text;
+            color: self.placeholder ? Theme.muted : Theme.foreground;
+            horizontal-alignment: center;
+            letter-spacing: root.address ? 0px : 2 * Theme.unit;
+        }
+        TouchArea { clicked => { root.focus(); } }
+    }
+}
+
+component MonitorMap inherits Rectangle {
+    height: 236 * Theme.unit;
+    background: Theme.surface;
+    border-width: 1px;
+    border-color: Theme.divider;
+    border-radius: 10 * Theme.unit;
+    clip: true;
+    property <length> unit: min(self.width / 400, self.height / 220);
+    property <int> dragging: -1;
+    property <length> offset-x;
+    property <length> offset-y;
+    changed tiles => { root.dragging = -1; }
+    in property <[KvmTile]> tiles: Kvm.tiles;
+    for item[i] in root.tiles: Rectangle {
+        x: (root.width - root.unit * 400) / 2 + item.x * root.unit;
+        y: (root.height - root.unit * 220) / 2 + item.y * root.unit;
+        width: item.w * root.unit;
+        height: item.h * root.unit;
+        property <bool> moving: root.dragging >= 0 && item.moves-with[root.dragging];
+        z: moving ? 2 : 1;
+        property <length> dx: moving ? root.offset-x : 0px;
+        property <length> dy: moving ? root.offset-y : 0px;
+        screen := Rectangle {
+            x: parent.dx + 1px;
+            y: parent.dy + 1px;
+            width: parent.width - 2px;
+            height: parent.height - 2px;
+            background: item.device.desk > 0 ? Theme.accent.with-alpha(0.19) : Theme.button-hover;
+            border-width: parent.moving ? 2px : 1px;
+            border-color: item.device.desk > 0 ? Theme.accent : Theme.border;
+            border-radius: 6 * Theme.unit;
+            clip: true;
+            property <bool> compact: self.width < 116 * Theme.unit || self.height < 64 * Theme.unit;
+            property <length> font: self.compact ? min(14 * Theme.unit, self.width / 6, self.height / 3) : min(12 * Theme.unit, self.width / 11, self.height / 6);
+            VerticalLayout {
+                alignment: center;
+                padding-left: screen.font * 1.6;
+                padding-right: screen.font * 1.6;
+                spacing: screen.font * 0.2;
+                for line[n] in screen.compact ? [item.device.desk > 0 ? "\{item.device.desk}" : "本机"]
+                        : [item.device.name, item.device.system, item.device.ip]: Label {
+                    horizontal-alignment: center;
+                    text: line;
+                    overflow: elide;
+                    color: n == 0 ? Theme.foreground : Theme.muted;
+                    font-weight: n == 0 ? 700 : 400;
+                    font-size: n == 0 ? screen.font * 1.12 : screen.font;
+                }
+            }
+        }
+        if item.device.desk > 0: TouchArea {
+            mouse-cursor: move;
+            pointer-event(e) => {
+                if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                    root.offset-x = 0px;
+                    root.offset-y = 0px;
+                    root.dragging = i;
+                }
+                if root.dragging == i {
+                    if e.kind == PointerEventKind.move {
+                        root.offset-x = self.mouse-x - self.pressed-x;
+                        root.offset-y = self.mouse-y - self.pressed-y;
+                    } else if e.kind == PointerEventKind.cancel {
+                        root.dragging = -1;
+                    } else if e.kind == PointerEventKind.up && e.button == PointerEventButton.left {
+                        root.dragging = -1;
+                        Kvm.place(i, (self.mouse-x - self.pressed-x) / root.unit, (self.mouse-y - self.pressed-y) / root.unit, false);
+                    }
+                }
+            }
+        }
+        for d in item.device.desk > 0 ? [{x: -1, y: 0, icon: "M9 1 L2 6 L9 11 Z"}, {x: 1, y: 0, icon: "M3 1 L10 6 L3 11 Z"},
+                  {x: 0, y: -1, icon: "M1 9 L6 2 L11 9 Z"}, {x: 0, y: 1, icon: "M1 3 L6 10 L11 3 Z"}] : []: ClickArea {
+            width: min(22 * Theme.unit, parent.width / 4, parent.height / 4);
+            height: self.width;
+            x: parent.dx + (parent.width - self.width) * (1 + d.x) / 2;
+            y: parent.dy + (parent.height - self.height) * (1 + d.y) / 2;
+            clicked => { Kvm.place(i, d.x, d.y, true); }
+            Path {
+                width: parent.width / 2; height: self.width;
+                viewbox-width: 12; viewbox-height: 12;
+                commands: d.icon;
+                fill: parent.has-hover ? Theme.accent : Theme.foreground.with-alpha(0.7);
+            }
+        }
+    }
+}
+
+export component KvmPanel inherits VerticalLayout {
+    property <bool> controlling: Kvm.sender && Kvm.count > 0;
+    property <bool> can-enter-ip: Kvm.sender && (Kvm.idle || Kvm.connected);
+    property <bool> can-connect: root.can-enter-ip && Kvm.count < Kvm.limit;
+    property <string> connect-icon: "M10 4 H21 V20 H10 M3 12 H15 M10 7 L15 12 L10 17";
+    alignment: start;
+    spacing: 12 * Theme.unit;
+    init => { Kvm.refresh(); }
+
+    if Kvm.idle: ComboRow {
+        title: "本机角色";
+        hint: "仅限同一局域网，使用增强权限运行";
+        options: ["被控端", "控制端"];
+        input-width: 100 * Theme.unit;
+        value: Kvm.sender ? 1 : 0;
+        selected(i) => { Kvm.select-role(i == 1); }
+    }
+    if Kvm.sender && Kvm.idle: NumberRow {
+        title: "剪贴板同步上限（MB）";
+        hint: "超出上限值时不接收或转发";
+        minimum: 16;
+        maximum: 10240;
+        value: Kvm.clipboard-mb;
+        committed(n) => { Kvm.set-clipboard-limit(n); }
+    }
+    if Kvm.sender && Kvm.idle: ComboRow {
+        title: "控制频率（Hz）";
+        height: 54 * Theme.unit;
+        options: Kvm.rates;
+        value: Kvm.rate;
+        input-width: 90 * Theme.unit;
+        selected(i) => { Kvm.set-rate-index(i); }
+    }
+    if !Kvm.sender: VerticalLayout {
+        spacing: 12 * Theme.unit;
+        if !Kvm.idle: SettingRow {
+            title: "配对密钥";
+            hint: "仅用于首次配对";
+            Label {
+                text: Kvm.code;
+                font-size: 21 * Theme.unit;
+                font-weight: 700;
+                letter-spacing: 3 * Theme.unit;
+                color: Theme.accent;
+            }
+        }
+        SettingRow {
+            title: "启动客户端";
+            height: max(74 * Theme.unit, ip.preferred-height + 24 * Theme.unit);
+            hint: Kvm.connected ? "已授权 " + Kvm.peer
+                : Kvm.idle ? "开启后，已配对的控制端可直接操作本机及管理员窗口"
+                : Kvm.addresses == "" ? "等待局域网连接" : "下次启动自动开启";
+            ip := Label {
+                text: Kvm.idle ? "" : Kvm.addresses;
+                color: Theme.accent;
+                horizontal-alignment: right;
+                font-weight: 600;
+            }
+            Rectangle { width: 16 * Theme.unit; }
+            Switch {
+                checked: !Kvm.idle;
+                toggled => { if self.checked { Kvm.stop(); } else { Kvm.listen(); } }
+            }
+        }
+    }
+    if root.can-enter-ip: SettingRow {
+        title: "被控端配对";
+        hint: "最多连接 \{Kvm.limit} 台";
+        address := HorizontalLayout {
+            property <bool> valid: Kvm.valid-peer(Kvm.peer);
+            spacing: 8 * Theme.unit;
+            cross-axis-alignment: center;
+            PairInput {
+                address: true;
+                text <=> Kvm.peer;
+                accepted => { if connect-button.enabled { Kvm.start(false); } }
+            }
+            ToolButton {
+                tip: "添加";
+                commands: "M4 12 H20 M12 4 V20";
+                enabled: address.valid;
+                clicked => { Kvm.start(true); }
+            }
+            connect-button := ToolButton {
+                tip: "连接";
+                commands: root.connect-icon;
+                icon-color: Theme.accent;
+                enabled: address.valid && root.can-connect;
+                clicked => { Kvm.start(false); }
+            }
+        }
+    }
+    if Kvm.sender && Kvm.needs-code: SettingRow {
+        title: "输入配对密钥";
+        hint: "请输入被控端显示的配对密钥";
+        PairInput {
+            text <=> Kvm.input;
+            accepted => { Kvm.confirm-code(Kvm.input); }
+        }
+    }
+    if Kvm.status != "": Label {
+        text: Kvm.status;
+        wrap: word-wrap;
+        color: Kvm.idle || Kvm.connected ? Theme.danger : Theme.foreground;
+    }
+    if !Kvm.idle && (Kvm.sender || Kvm.connected): HorizontalLayout {
+        spacing: 8 * Theme.unit;
+        cross-axis-alignment: center;
+        if root.controlling: Hint { text: "按 Shift+Ctrl+Alt+Q 全部断开"; }
+        Rectangle { horizontal-stretch: 1; }
+        if Kvm.needs-code: ActionButton {
+            text: "确认配对";
+            primary: true;
+            clicked => { Kvm.confirm-code(Kvm.input); }
+        }
+        ActionButton {
+            text: !Kvm.connected ? "取消" : Kvm.sender ? "全部断开" : "断开连接";
+            danger: true;
+            clicked => { if Kvm.connected { Kvm.stop(); } else { Kvm.cancel(); } }
+        }
+    }
+    if !Kvm.sender && Kvm.connected: Hint { text: "按 Shift+Ctrl+Alt+Q 断开连接"; }
+    if root.controlling: VerticalLayout {
+        spacing: 6 * Theme.unit;
+        Label { text: "排列显示器 · 已连接 \{Kvm.count}/\{Kvm.limit} 台被控端"; font-weight: 600; }
+        MonitorMap {}
+    }
+    if Kvm.devices.length > 0: VerticalLayout {
+        spacing: 8 * Theme.unit;
+        Label { text: "已配对设备"; font-weight: 600; }
+        for device[i] in Kvm.devices: SettingRow {
+            height: 50 * Theme.unit;
+            title: Kvm.sender && device.desk > 0 ? "\{device.desk}  ·  \{device.name}" : device.name;
+            Hint {
+                text: Kvm.sender && device.desk > 0 ? device.ip : device.system;
+                width: min(self.preferred-width, 138 * Theme.unit) + 12 * Theme.unit;
+                horizontal-alignment: right;
+                overflow: elide;
+            }
+            Rectangle { width: 12 * Theme.unit; }
+            if Kvm.sender: ToolButton {
+                property <bool> active: device.desk > 0;
+                enabled: self.active || (root.can-connect && device.can-connect);
+                tip: self.active ? "断开连接" : !device.can-connect ? "请先手动连接一次以记录地址" : "连接";
+                icon-color: self.active ? Theme.danger : Theme.accent;
+                commands: self.active ? "M12 2 V12 M6 5.5 A9 9 0 1 0 18 5.5"
+                    : root.connect-icon;
+                clicked => { Kvm.connect(i, self.active); }
+            }
+            if Kvm.sender: Rectangle { width: 6 * Theme.unit; }
+            DeleteButton { clicked => { Kvm.forget(i); } }
+        }
+    }
+}
+
+// 仅在已穿屏时接收鼠标消息，尺寸按真实桌面像素固定。
+export component KvmEdge inherits Window {
+    title: "桌雀 · 跨屏控制";
+    no-frame: true;
+    always-on-top: true;
+    width: 1phx;
+    height: 1phx;
+    background: transparent;
+}
+
+export component KvmBar inherits Window {
+    title: "桌雀 · 键鼠共享";
+    no-frame: true;
+    always-on-top: true;
+    background: Theme.toolbar-background;
+    out property <length> bar-width: 244 * Theme.unit;
+    out property <length> strip-height: 4 * Theme.unit;
+    width: bar-width;
+    height: strip.height + root.reveal;
+    in property <string> ip;
+    in property <bool> sender;
+    in property <int> receiver-count;
+    in property <int> grade;
+    in property <bool> expanded;
+    in property <bool> controlling;
+    property <length> reveal: root.expanded ? panel.height : 0px;
+    animate reveal { duration: 100ms; easing: ease-out; }
+    property <[color]> colors: [#9398a1, #22bb60, #87bd30, #d3c020, #f0a020, #f36b22, #db3535];
+    panel := Rectangle {
+        y: strip.y - self.height;
+        height: 30 * Theme.unit;
+        HorizontalLayout {
+            padding-left: 8 * Theme.unit;
+            padding-right: 2 * Theme.unit;
+            spacing: 7 * Theme.unit;
+            alignment: center;
+            cross-axis-alignment: center;
+            if !root.sender: Rectangle {
+                width: 9 * Theme.unit;
+                height: self.width;
+                border-radius: self.width / 2;
+                background: strip.background;
+            }
+            Label {
+                font-size: 12 * Theme.unit;
+                font-weight: 600;
+                text: root.sender ? "被控端 \{root.receiver-count} 台" : root.ip;
+            }
+            Hint { text: "Shift+Ctrl+Alt+Q"; }
+            ToolButton {
+                width: 23 * Theme.unit;
+                icon-size: 16 * Theme.unit;
+                icon-color: Theme.danger;
+                commands: "M12 2 V12 M6 5.5 A9 9 0 1 0 18 5.5";
+                tip: "断开连接";
+                clicked => { root.close(); }
+            }
+        }
+    }
+    strip := Rectangle {
+        y: root.height - self.height;
+        height: root.strip-height;
+        background: root.colors[root.sender ? 0 : root.grade];
+        if root.controlling: Rectangle {
+            width: parent.width / 3;
+            x: self.width;
+            background: Theme.accent;
+        }
+    }
+}

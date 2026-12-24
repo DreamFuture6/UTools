@@ -1,7 +1,11 @@
 [package]
-name = "UTools"
-version = "0.4.0"
+name = "ZhuoQue"
+version = "0.5.0"
 edition = "2024"
+
+[package.metadata.winresource]
+FileDescription = "桌雀"
+OriginalFilename = "ZhuoQue.exe"
 
 [dependencies]
 slint = { version = "1.19", default-features = false, features = [
@@ -31,15 +35,29 @@ quircs = "0.10"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 winreg = "0.56"
+snow = { version = "0.10.3", default-features = false, features = [
+    "std", "use-curve25519", "use-chacha20poly1305", "use-sha2", "use-getrandom"
+] }
+socket2 = "0.6"
+getrandom = { version = "0.4", features = ["std"] }
+spake2 = { version = "0.5.0-pre.0", features = ["getrandom"] }
+zeroize = "1"
 # 复用 Slint 已使用的矢量光栅化库绘制手势。
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Dwm",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_Ole",
+    "Win32_System_SystemInformation",
     "Win32_System_Shutdown",
     "Win32_System_Power",
     "Win32_Security",
+    "Win32_Security_Cryptography",
     "Win32_Devices_Display",
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",
@@ -57,6 +75,7 @@ windows = { version = "0.62", features = [
     "Win32_System_WinRT",
     "Win32_Networking_WinHttp",
     "Win32_System_Ole",
+    "Win32_System_DataExchange",
     "Win32_System_Memory",
     "Win32_System_SystemServices",
     "Win32_UI_Shell_Common",
@@ -105,6 +124,13 @@ notify-rust = "4"
 [build-dependencies]
 slint-build = "1.19.0"
 winresource = "0.1"
+
+# 调试时也优化 KVM 加密传输，降低大文件分块的 CPU 开销。
+[profile.dev.package]
+snow = { opt-level = 3 }
+chacha20poly1305 = { opt-level = 3 }
+chacha20 = { opt-level = 3 }
+poly1305 = { opt-level = 3 }
 
 # 调试界面时也优化 OCR 的模型推理和运算内核。
 [profile.dev.package.qppocr-core]

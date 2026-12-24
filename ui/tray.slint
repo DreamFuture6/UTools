@@ -1,9 +1,14 @@
 export component AppTray inherits SystemTrayIcon {
     icon: @image-url("../assets/icon.png");
-    tooltip: "UTools";
+    tooltip: "桌雀（ZhuoQue）";
+    callback tray-click();
+    clicked => { root.tray-click(); }
 
     callback capture(bool);
     callback reopen-last-pin();
+    callback show-history();
+    callback open-audio();
+    in property <bool> audio-supported;
     callback hotkey(int, bool);
     callback input-stopped();
     callback toggle-zone();
@@ -22,6 +27,11 @@ export component AppTray inherits SystemTrayIcon {
         }
 
         MenuItem {
+            title: "历史贴图";
+            activated => { root.show-history(); }
+        }
+
+        MenuItem {
             title: "关闭所有贴图";
             activated => { root.close-all-request(); }
         }
@@ -36,6 +46,11 @@ export component AppTray inherits SystemTrayIcon {
         MenuItem {
             title: "文字识别";
             activated => { root.capture-request(true); }
+        }
+
+        if root.audio-supported: MenuItem {
+            title: "录音";
+            activated => { root.open-audio(); }
         }
 
         MenuSeparator { }

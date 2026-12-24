@@ -2,7 +2,10 @@ use super::{Recorder, save_dialog};
 use crate::{
     AudioRecorder, Result,
     record_native::{CANCELLED, PAUSED, RUNNING, STOPPED, audio::Recording},
-    utils::{center_window, fit_position, focus_window, notify, prepare_tool_window, work_area},
+    utils::{
+        center_window, fit_position, focus_window, notify, notify_error, prepare_tool_window,
+        work_area,
+    },
 };
 use slint::{ComponentHandle, Timer, TimerMode, winit_030::WinitWindowAccessor};
 use std::{
@@ -28,12 +31,14 @@ pub(super) struct Manager {
 impl Recorder {
     pub async fn open_audio(self: &Rc<Self>) -> Result<()> {
         if let Some(m) = self.audio.borrow().as_ref() {
+            m.ui.window().set_minimized(false);
             focus_window(m.ui.window());
             return Ok(());
         }
         let ui = crate::settings::themed(AudioRecorder::new()?);
         let window = ui.window().winit_window().await?;
         prepare_tool_window(&window);
+        crate::utils::exclude_global_mouse(crate::utils::win32_handle(&window)?);
         center_window(ui.window(), &window);
         let weak = ui.as_weak();
         ui.on_resize(move |width, height| {
@@ -63,10 +68,8 @@ impl Recorder {
         });
         let weak = Rc::downgrade(&m);
         m.ui.on_action(move |action| {
-            if let Some(m) = weak.upgrade()
-                && let Err(e) = m.action(action)
-            {
-                notify("录音操作失败", &e.to_string());
+            if let Some(m) = weak.upgrade() {
+                notify_error("录音操作失败", m.action(action));
             }
         });
         let weak = Rc::downgrade(&m);
@@ -92,7 +95,7 @@ impl Manager {
                 let recording = self.recording.clone();
                 recording.mode.store(RUNNING, Relaxed);
                 let job = thread::Builder::new()
-                    .name("utools-audio".into())
+                    .name("zhuoque-audio".into())
                     .spawn(move || recording.record(system, mic).map_err(|e| e.to_string()))?;
                 self.job.replace(Some(job));
                 self.ui.set_phase(1);
@@ -143,9 +146,7 @@ impl Manager {
             Ok(Some(file)) => {
                 self.file.replace(Some(file));
                 self.ui.set_phase(4);
-                if let Err(e) = self.save() {
-                    notify("保存录音失败", &e.to_string());
-                }
+                notify_error("保存录音失败", self.save());
             }
             Ok(None) => self.reset(),
             Err(e) => {

@@ -1,4 +1,7 @@
 fn main() {
+    println!("cargo:rerun-if-changed=assets/icon.png");
+    println!("cargo:rerun-if-changed=assets/icon.ico");
+
     // 编译 Slint 界面，并嵌入图片资源
     slint_build::compile_with_config(
         "ui/settings.slint",

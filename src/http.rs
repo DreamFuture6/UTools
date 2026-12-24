@@ -1,5 +1,7 @@
 use crate::Result;
 
+pub const GITHUB_REPO: &str = concat!("/DreamFuture6/", env!("CARGO_PKG_NAME"));
+
 pub fn get(
     host: &str,
     path: &str,
@@ -34,7 +36,7 @@ pub fn get(
 
     let session = unsafe {
         Handle::new(WinHttpOpen(
-            w!("UTools"),
+            w!("ZhuoQue"),
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             None,
             None,

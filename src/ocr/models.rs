@@ -31,6 +31,7 @@ pub(super) fn installed(dir: &Path) -> bool {
 
 #[cfg(windows)]
 fn download(dir: &Path, mut progress: impl FnMut(i32)) -> Result<()> {
+    use crate::http::GITHUB_REPO;
     use std::io::Write;
     fs::create_dir_all(dir.join("small"))?;
     let total: u64 = FILES.iter().map(|f| f.1).sum();
@@ -42,9 +43,8 @@ fn download(dir: &Path, mut progress: impl FnMut(i32)) -> Result<()> {
             done += size;
             continue;
         }
-        let url = format!(
-            "/DreamFuture6/UTools/dfcf9c85598d568d4257f840cfd84f5df5011b4e/assets/ocr/{name}"
-        );
+        let url =
+            format!("{GITHUB_REPO}/dfcf9c85598d568d4257f840cfd84f5df5011b4e/assets/ocr/{name}");
         let mut file = tempfile::Builder::new().suffix(".part").tempfile_in(dir)?;
         let received = crate::http::get("raw.githubusercontent.com", &url, size, |data, _, _| {
             file.write_all(data)?;
@@ -218,28 +218,5 @@ pub fn bind(ui: &Settings) {
 }
 
 #[cfg(all(test, windows))]
-#[test]
-#[ignore = "从 GitHub 下载完整 OCR 模型"]
-fn download_and_recognize() -> Result<()> {
-    let temp = tempfile::tempdir()?;
-    let dir = temp.path();
-    fs::write(dir.join("dict.txt"), "partial")?;
-    download(dir, |p| {
-        if p % 20 == 0 {
-            println!("{p}%")
-        }
-    })?;
-    assert!(installed(dir));
-    for (name, _) in FILES {
-        assert!(
-            fs::read(dir.join(name))? == fs::read(Path::new("assets/ocr").join(name))?,
-            "{name}"
-        );
-    }
-    let image = xcap::image::open("assets/settings.png")?.into_rgba8();
-    let lines = super::recognize(image, &super::load(dir, 2)?)?;
-    assert!(lines.iter().any(|(text, ..)| text.contains("UTools")));
-    remove(dir)?;
-    assert!(!installed(dir));
-    Ok(())
-}
+#[path = "tests/models.rs"]
+mod tests;

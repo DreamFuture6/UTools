@@ -70,16 +70,22 @@ pub(crate) fn cursor_position(window: &slint::Window) -> PhysicalPosition {
     }
 }
 
-// 桌面物理坐标下的可用区域和所在屏幕的缩放比例。
-pub(crate) fn work_area(w: &Window, pos: PhysicalPosition) -> Option<(i32, i32, i32, i32, f32)> {
-    let m = w
-        .available_monitors()
+fn monitor_at(
+    w: &Window,
+    pos: PhysicalPosition,
+) -> Option<slint::winit_030::winit::monitor::MonitorHandle> {
+    w.available_monitors()
         .find(|m| {
             let (p, s) = (m.position(), m.size());
             (p.x..p.x + s.width as i32).contains(&pos.x)
                 && (p.y..p.y + s.height as i32).contains(&pos.y)
         })
-        .or_else(|| w.current_monitor())?;
+        .or_else(|| w.current_monitor())
+}
+
+// 桌面物理坐标下的可用区域和所在屏幕的缩放比例。
+pub(crate) fn work_area(w: &Window, pos: PhysicalPosition) -> Option<(i32, i32, i32, i32, f32)> {
+    let m = monitor_at(w, pos)?;
     let scale = m.scale_factor() as f32;
     #[cfg(windows)]
     {
@@ -125,9 +131,107 @@ pub(crate) fn center_window(window: &slint::Window, native: &Window) {
     }
 }
 
+pub(crate) fn center_dialog(
+    window: &slint::Window,
+    native: &Window,
+    parent: Option<&slint::Window>,
+) {
+    // 父窗口的位置和尺寸都包含原生边框。后台弹窗按整块屏幕居中。
+    let target = parent
+        .and_then(|p| {
+            let origin = p.position();
+            p.with_winit_window(|w| (origin, w.outer_size(), w.scale_factor()))
+        })
+        .or_else(|| {
+            let m = monitor_at(native, cursor_position(window))?;
+            let p = m.position();
+            Some((PhysicalPosition::new(p.x, p.y), m.size(), m.scale_factor()))
+        });
+    let Some((origin, size, scale)) = target else {
+        return;
+    };
+    let child = native
+        .outer_size()
+        .to_logical::<f64>(native.scale_factor())
+        .to_physical::<u32>(scale);
+    let mut pos = PhysicalPosition::new(
+        origin.x + (size.width as i32 - child.width as i32) / 2,
+        origin.y + (size.height as i32 - child.height as i32) / 2,
+    );
+    if parent.is_some() {
+        let center = PhysicalPosition::new(
+            origin.x + size.width as i32 / 2,
+            origin.y + size.height as i32 / 2,
+        );
+        if let Some(area) = work_area(native, center) {
+            pos = fit_position(
+                pos,
+                slint::PhysicalSize::new(child.width, child.height),
+                area,
+            );
+        }
+    }
+    window.set_position(pos);
+}
+
+// 窗口属性让独立运行的输入助手也能识别需要放行的窗口。
+#[cfg(windows)]
+pub(crate) const IGNORE_MOUSE: *const u16 = windows_sys::core::w!("ZhuoQue.IgnoreMouse");
+#[cfg(windows)]
+pub(crate) const IGNORE_RESIZE: *const u16 = windows_sys::core::w!("ZhuoQue.IgnoreResize");
+
+#[cfg(windows)]
+pub(crate) fn exclude_global_mouse(window: HWND) {
+    mark_window(window, IGNORE_MOUSE);
+}
+
+#[cfg(windows)]
+pub(crate) fn mark_window(window: HWND, property: *const u16) {
+    use windows_sys::Win32::{
+        Foundation::*,
+        UI::{
+            Shell::{DefSubclassProc, SetWindowSubclass},
+            WindowsAndMessaging::*,
+        },
+    };
+
+    unsafe extern "system" fn cleanup(
+        h: HWND,
+        msg: u32,
+        wp: WPARAM,
+        lp: LPARAM,
+        property: usize,
+        _: usize,
+    ) -> LRESULT {
+        unsafe {
+            if msg == WM_NCDESTROY {
+                RemovePropW(h, property as *const u16);
+            }
+            DefSubclassProc(h, msg, wp, lp)
+        }
+    }
+    unsafe {
+        SetWindowSubclass(window.0, Some(cleanup), property as usize, 0);
+        SetPropW(window.0, property, window.0);
+    }
+}
+
 // 工具窗口不显示任务栏图标和系统阴影。
 #[cfg(target_os = "windows")]
 pub(crate) fn prepare_tool_window(window: &Window) {
+    let _ = configure_tool_window(window, ToolWindow::Plain);
+}
+
+#[cfg(windows)]
+#[derive(Copy, Clone, PartialEq)]
+pub(crate) enum ToolWindow {
+    Plain,
+    Popup,
+    Cursor,
+}
+
+#[cfg(windows)]
+pub(crate) fn configure_tool_window(window: &Window, kind: ToolWindow) -> Result<HWND> {
     use slint::winit_030::winit::platform::windows::WindowExtWindows;
     use windows_sys::Win32::{
         Foundation::*,
@@ -138,9 +242,24 @@ pub(crate) fn prepare_tool_window(window: &Window) {
         },
     };
 
-    // winit 显隐窗口时会重写扩展样式，保留工具窗口标记，避免系统重新添加任务栏按钮。
-    fn tool_style(style: u32) -> u32 {
-        (style & !WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW
+    // winit 会在显隐时重写样式。小型弹出窗口必须同时去掉原生标题栏和窗口边缘。
+    fn tool_style(index: i32, style: u32, popup: bool) -> u32 {
+        match index {
+            GWL_STYLE if popup => (style & !WS_OVERLAPPEDWINDOW) | WS_POPUP,
+            GWL_EXSTYLE => {
+                let style = (style & !WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW;
+                if popup {
+                    (style | WS_EX_NOACTIVATE)
+                        & !(WS_EX_WINDOWEDGE
+                            | WS_EX_CLIENTEDGE
+                            | WS_EX_STATICEDGE
+                            | WS_EX_DLGMODALFRAME)
+                } else {
+                    style
+                }
+            }
+            _ => style,
+        }
     }
     unsafe extern "system" fn keep_style(
         h: HWND,
@@ -148,35 +267,67 @@ pub(crate) fn prepare_tool_window(window: &Window) {
         wp: WPARAM,
         lp: LPARAM,
         _: usize,
-        _: usize,
+        kind: usize,
     ) -> LRESULT {
         unsafe {
-            if msg == WM_STYLECHANGING && wp as i32 == GWL_EXSTYLE {
+            let popup = kind != ToolWindow::Plain as usize;
+            if popup {
+                // 无边框窗口没有非客户区。保留 winit 的激活通知，避免系统重画标题栏。
+                match msg {
+                    WM_SETCURSOR if kind == ToolWindow::Cursor as usize => {
+                        SetCursor(std::ptr::null_mut());
+                        return 1;
+                    }
+                    WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
+                    WM_NCPAINT => return 0,
+                    WM_NCACTIVATE => return DefSubclassProc(h, msg, wp, -1),
+                    _ => {}
+                }
+            }
+            if msg == WM_STYLECHANGING {
                 let style = &mut *(lp as *mut STYLESTRUCT);
-                style.styleNew = tool_style(style.styleNew);
-            } else if msg == WM_NCDESTROY {
-                RemovePropW(h, windows_sys::core::w!("UTools.DropZone"));
+                style.styleNew = tool_style(wp as i32, style.styleNew, popup);
             }
             DefSubclassProc(h, msg, wp, lp)
         }
     }
 
     window.set_undecorated_shadow(false);
-    if let Ok(hwnd) = win32_handle(window) {
-        unsafe {
-            let style = GetWindowLongW(hwnd.0, GWL_EXSTYLE) as u32;
-            if style != tool_style(style) {
-                SetWindowSubclass(hwnd.0, Some(keep_style), 1, 0);
-                SetWindowLongW(hwnd.0, GWL_EXSTYLE, tool_style(style) as i32);
+    let popup = kind != ToolWindow::Plain;
+    let hwnd = win32_handle(window)?;
+    unsafe {
+        let style = GetWindowLongW(hwnd.0, GWL_EXSTYLE) as u32;
+        let extended = tool_style(GWL_EXSTYLE, style, popup);
+        if popup || style != extended {
+            if SetWindowSubclass(hwnd.0, Some(keep_style), 1, kind as usize) == 0 && popup {
+                return Err("无法初始化工具窗口".into());
             }
-            DwmSetWindowAttribute(
-                hwnd.0,
-                DWMWA_TRANSITIONS_FORCEDISABLED as u32,
-                (&1i32 as *const i32).cast(),
-                4,
-            );
+            SetWindowLongW(hwnd.0, GWL_EXSTYLE, extended as i32);
         }
+        if popup {
+            let style = GetWindowLongW(hwnd.0, GWL_STYLE) as u32;
+            SetWindowLongW(hwnd.0, GWL_STYLE, tool_style(GWL_STYLE, style, true) as i32);
+            if SetWindowPos(
+                hwnd.0,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            ) == 0
+            {
+                return Err(std::io::Error::last_os_error().into());
+            }
+        }
+        DwmSetWindowAttribute(
+            hwnd.0,
+            DWMWA_TRANSITIONS_FORCEDISABLED as u32,
+            (&1i32 as *const i32).cast(),
+            4,
+        );
     }
+    Ok(hwnd)
 }
 
 #[cfg(windows)]
@@ -219,25 +370,25 @@ impl Drop for WinRt {
     }
 }
 
+pub(crate) fn notify_error(title: &str, result: std::result::Result<(), impl std::fmt::Display>) {
+    if let Err(e) = result {
+        notify(title, &e.to_string());
+    }
+}
+
 // 发送系统级桌面通知
 pub(crate) fn notify(title: &str, body: &str) {
     #[cfg(target_os = "windows")]
-    {
-        if let Err(_e) = notify_windows(title, body) {
-            debug_log!("系统通知发送失败：{_e}");
-        }
-    }
+    let result = notify_windows(title, body);
     #[cfg(not(target_os = "windows"))]
-    {
-        if let Err(_e) = notify_rust::Notification::new()
-            .appname("UTools")
-            .summary(title)
-            .body(body)
-            .timeout(5000)
-            .show()
-        {
-            debug_log!("系统通知发送失败：{_e}");
-        }
+    let result = notify_rust::Notification::new()
+        .appname("ZhuoQue")
+        .summary(title)
+        .body(body)
+        .timeout(5000)
+        .show();
+    if let Err(_e) = result {
+        debug_log!("系统通知发送失败：{_e}");
     }
 }
 
@@ -249,7 +400,7 @@ fn notify_windows(title: &str, body: &str) -> Result<()> {
         core::HSTRING,
     };
 
-    let app_id = HSTRING::from("UTools.Desktop");
+    let app_id = HSTRING::from("ZhuoQue.Desktop");
     let notifier = ToastNotificationManager::CreateToastNotifierWithId(&app_id)?;
 
     // 清除本应用的历史通知
@@ -283,7 +434,7 @@ fn notify_windows(title: &str, body: &str) -> Result<()> {
 
     // 用固定标识替换旧通知，确保通知对象在本次 WinRT 作用域内释放。
     toast.SetTag(&HSTRING::from("notification"))?;
-    toast.SetGroup(&HSTRING::from("UTools"))?;
+    toast.SetGroup(&HSTRING::from("ZhuoQue"))?;
     toast.SetSuppressPopup(false)?;
     notifier.Show(&toast)?;
 

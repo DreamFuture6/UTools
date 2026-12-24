@@ -130,6 +130,8 @@ pub fn open(
     clipboard: Rc<RefCell<arboard::Clipboard>>,
 ) -> Result<()> {
     let ui = crate::settings::themed(OcrWindow::new()?);
+    ui.global::<crate::Theme>()
+        .set_unit(capture.global::<crate::Theme>().get_unit());
     let capture = capture.window();
     let scale = capture.scale_factor();
     let mut origin = capture.position();
@@ -174,11 +176,15 @@ pub fn open(
 
     // 只在显示期间保留窗口，关闭回调不持有窗口自身。
     let owner = Rc::downgrade(window);
+    #[cfg(windows)]
+    let selection = std::cell::Cell::new(Some(settings::input::Selection::begin()));
     ui.window().on_close_requested(move || {
         models::cancel_wait();
         if let Some(window) = owner.upgrade() {
             window.take();
         }
+        #[cfg(windows)]
+        selection.take();
         slint::CloseRequestResponse::HideWindow
     });
 
@@ -321,25 +327,5 @@ fn run(ui: &OcrWindow, image: RgbaImage) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn recognize_with_cached_engine() -> Result<()> {
-        let engine = load(std::path::Path::new("assets/ocr"), 2)?;
-        let image = xcap::image::open("assets/settings.png")?.into_rgba8();
-        let first = recognize(image.clone(), &engine)?;
-        assert!(first.iter().any(|(text, ..)| text.contains("UTools")));
-        assert_eq!(recognize(image, &engine)?.len(), first.len());
-        Ok(())
-    }
-
-    #[test]
-    fn line_bounds_use_all_corners_and_clip_to_selection() {
-        let points = [[20., 10.], [110., 5.], [90., 40.], [10., 55.]];
-        let line = text_line("文字".into(), points, 100., 50.).unwrap();
-        assert_eq!(line, ("文字".into(), 0.1, 0.1, 0.9, 0.9));
-        assert!(text_line(" ".into(), points, 100., 50.).is_none());
-        assert!(text_line("文字".into(), points, 8., 50.).is_none());
-    }
-}
+#[path = "ocr/tests/ocr.rs"]
+mod tests;

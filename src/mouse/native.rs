@@ -3,7 +3,11 @@ use super::{
     Action, Config,
     recognizer::{self, Point},
 };
-use crate::{AppTray, Result, settings::input, utils::notify};
+use crate::{
+    AppTray, Result,
+    settings::{input, kvm::ScreenLock},
+    utils::notify,
+};
 use std::{
     cell::RefCell,
     ptr::{null, null_mut},
@@ -50,6 +54,10 @@ impl Host {
     }
 
     pub fn handle(&self, event: Input) {
+        // 忽略钩子在框选开始前已经排队、尚未执行的动作。
+        if input::Selection::active() {
+            return;
+        }
         match event {
             Input::Zone => match self {
                 Self::App(w) => {
@@ -61,9 +69,9 @@ impl Host {
             },
             Input::Run(target, commands, count) => {
                 for _ in 1..count {
-                    execute(self.clone(), target, commands.clone().into_iter());
+                    execute(self.clone(), target, commands.clone().into_iter(), None);
                 }
-                execute(self.clone(), target, commands.into_iter());
+                execute(self.clone(), target, commands.into_iter(), None);
             }
         }
     }
@@ -94,6 +102,7 @@ impl Listener {
     }
 
     fn start(config: &Config, dispatch: impl Fn(Input) + Send + Sync + 'static) -> Result<Self> {
+        let selecting = input::Selection::active();
         let dispatch: Dispatch = Arc::new(dispatch);
         let config = Arc::new(Mutex::new(Arc::new(config.clone())));
         let shared = config.clone();
@@ -116,10 +125,16 @@ impl Listener {
                     stroke: None,
                     timer: 0,
                     cancelled: false,
+                    selecting,
                 }));
                 let _ = tx.send(Ok(GetCurrentThreadId()));
                 let mut overlay = None;
                 while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                    if msg.hwnd.is_null() && msg.message == WM_APP + 2 {
+                        STATE.with_borrow_mut(|s| s.as_mut().unwrap().selecting(msg.wParam != 0));
+                        overlay = None;
+                        continue;
+                    }
                     if msg.hwnd.is_null() && msg.message == WM_APP + 1 {
                         STATE.with_borrow_mut(|s| {
                             s.as_mut().unwrap().config = shared.lock().unwrap().clone()
@@ -157,6 +172,12 @@ impl Listener {
             id,
             worker: Some(worker),
         })
+    }
+
+    pub(crate) fn selecting(&self, active: bool) {
+        unsafe {
+            PostThreadMessageW(self.id, WM_APP + 2, active.into(), 0);
+        }
     }
 
     fn update(&self, c: &Config) {
@@ -214,7 +235,7 @@ fn title(hwnd: HWND) -> String {
 pub fn windows() -> Vec<(String, String)> {
     unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> i32 {
         unsafe {
-            if GetPropW(hwnd, w!("UTools.Pin")).is_null()
+            if !ignores_mouse(hwnd)
                 && IsWindowVisible(hwnd) != 0
                 && GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW == 0
                 && let Some(exe) = program(hwnd)
@@ -286,7 +307,7 @@ struct Stroke {
     released: Option<Instant>,
 }
 
-fn monitor(pt: POINT) -> Option<(isize, RECT)> {
+pub(crate) fn monitor(pt: POINT) -> Option<(isize, RECT)> {
     let handle = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
     Some((handle as isize, monitor_rect(handle)?))
 }
@@ -309,8 +330,8 @@ fn allowed(config: &Config, target: HWND, exe: &str) -> bool {
 
 fn ignores_mouse(hwnd: HWND) -> bool {
     unsafe {
-        !GetPropW(hwnd, w!("UTools.Pin")).is_null()
-            || !GetPropW(hwnd, w!("UTools.DropZone")).is_null()
+        !GetPropW(hwnd, w!("ZhuoQue.Pin")).is_null()
+            || !GetPropW(hwnd, crate::utils::IGNORE_MOUSE).is_null()
     }
 }
 
@@ -455,6 +476,21 @@ struct Zones {
     wheel: Option<(usize, i32)>,
 }
 
+// 录屏和长截图的全屏覆盖层允许鼠标穿透，不应拦截 KVM 切屏。
+fn blocks_switch(hwnd: HWND, screen: RECT) -> bool {
+    const OVERLAY: u32 = WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT;
+    fullscreen(hwnd, screen)
+        && (unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32 & OVERLAY) != OVERLAY
+}
+
+// 为现有触发角保留相同范围。
+pub(crate) fn can_switch_screen(pt: POINT) -> bool {
+    monitor(pt).is_some_and(|(_, screen)| {
+        Zones::default().hit(screen, pt, WM_MOUSEMOVE, 0).is_none()
+            && !blocks_switch(unsafe { GetForegroundWindow() }, screen)
+    })
+}
+
 impl Zones {
     // 左右上下、左上右上左下右下。角落只在进入时触发，离开后重新生效。
     fn hit(&mut self, screen: RECT, pt: POINT, msg: u32, delta: i16) -> Option<(usize, usize)> {
@@ -509,6 +545,7 @@ struct State {
     stroke: Option<Stroke>,
     timer: usize,
     cancelled: bool,
+    selecting: bool,
 }
 
 thread_local! {
@@ -523,6 +560,21 @@ enum Event {
 }
 
 impl State {
+    fn selecting(&mut self, active: bool) {
+        self.selecting = active;
+        if active {
+            self.zones.shake = None;
+            self.zones.wheel = None;
+            if let Some(stroke) = self.stroke.take() {
+                unsafe {
+                    KillTimer(null_mut(), self.timer);
+                }
+                // 钩子已经吞掉按下时，配对吞掉松开，绝不补发右键点击。
+                self.cancelled = stroke.released.is_none();
+            }
+        }
+    }
+
     fn tick(&mut self) -> Event {
         let Some(s) = self.stroke.as_mut() else {
             return Event::Idle;
@@ -568,8 +620,11 @@ impl State {
             return false;
         }
         let target = unsafe { GetForegroundWindow() };
+        // 置顶的工具窗口可能位于鼠标下方，但没有前台焦点。
+        let hovered = unsafe { GetAncestor(WindowFromPoint(pt), GA_ROOT) };
         if fullscreen(target, screen)
             || ignores_mouse(target)
+            || hovered != target && ignores_mouse(hovered)
             || !c.excluded.is_empty()
                 && program(target).is_some_and(|exe| !allowed(c, target, &exe))
         {
@@ -599,6 +654,9 @@ impl State {
 
     fn input(&mut self, msg: u32, pt: POINT, delta: i16) -> bool {
         match msg {
+            WM_MBUTTONUP => return std::mem::take(&mut self.zones.middle),
+            WM_RBUTTONUP if std::mem::take(&mut self.cancelled) => return true,
+            _ if self.selecting => return false,
             WM_LBUTTONDOWN if self.config.shake_enabled() => self.zones.shake = Shake::begin(pt),
             WM_LBUTTONUP => self.zones.shake = None,
             WM_MOUSEMOVE if self.zones.shake.as_mut().is_some_and(|s| s.moved(pt)) => {
@@ -619,7 +677,6 @@ impl State {
                     (self.dispatch)(Input::Zone);
                 }
             }
-            WM_MBUTTONUP => return std::mem::take(&mut self.zones.middle),
             WM_MOUSEMOVE | WM_MOUSEWHEEL | WM_MBUTTONDOWN
                 if self.stroke.is_none() && !self.cancelled =>
             {
@@ -639,9 +696,6 @@ impl State {
                 }
             }
             WM_MOUSEMOVE | WM_RBUTTONUP => {
-                if msg == WM_RBUTTONUP && std::mem::take(&mut self.cancelled) {
-                    return true;
-                }
                 if let Some(s) = self.stroke.as_mut() {
                     s.move_to((pt.x as f32, pt.y as f32));
                     if msg == WM_RBUTTONUP {
@@ -691,29 +745,31 @@ unsafe extern "system" fn mouse_proc(code: i32, msg: WPARAM, data: LPARAM) -> LR
     }
 }
 
-fn right_click(released: bool) {
-    let mouse = |flags| INPUT {
+pub(crate) fn mouse(mi: MOUSEINPUT) -> INPUT {
+    INPUT {
         r#type: INPUT_MOUSE,
-        Anonymous: INPUT_0 {
-            mi: MOUSEINPUT {
-                dwFlags: flags,
-                ..Default::default()
-            },
-        },
-    };
-    let input = [mouse(MOUSEEVENTF_RIGHTDOWN), mouse(MOUSEEVENTF_RIGHTUP)];
-    unsafe {
-        SendInput(
-            if released { 2 } else { 1 },
-            input.as_ptr(),
-            size_of::<INPUT>() as i32,
-        );
+        Anonymous: INPUT_0 { mi },
     }
 }
 
-fn keyboard(key: u16, flags: u32) -> INPUT {
-    let unicode = flags & KEYEVENTF_UNICODE != 0;
-    let flags = if !unicode && matches!(key,33..=40|44..=46|91|166..=179) {
+pub(crate) fn inject(events: &[INPUT]) -> bool {
+    let n = events.len() as u32;
+    n != 0 && unsafe { SendInput(n, events.as_ptr(), size_of::<INPUT>() as i32) == n }
+}
+
+fn right_click(released: bool) {
+    let input = [MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP].map(|flags| {
+        mouse(MOUSEINPUT {
+            dwFlags: flags,
+            ..Default::default()
+        })
+    });
+    inject(&input[..if released { 2 } else { 1 }]);
+}
+
+pub(crate) fn keyboard(key: u16, flags: u32) -> INPUT {
+    let scan = flags & (KEYEVENTF_UNICODE | KEYEVENTF_SCANCODE) != 0;
+    let flags = if !scan && matches!(key,33..=40|44..=46|91|166..=179) {
         flags | KEYEVENTF_EXTENDEDKEY
     } else {
         flags
@@ -722,8 +778,8 @@ fn keyboard(key: u16, flags: u32) -> INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
-                wVk: if unicode { 0 } else { key },
-                wScan: if unicode { key } else { 0 },
+                wVk: if scan { 0 } else { key },
+                wScan: if scan { key } else { 0 },
                 dwFlags: flags,
                 ..Default::default()
             },
@@ -750,8 +806,7 @@ fn send(arg: &str, text: bool) -> bool {
             events.push(keyboard(k, KEYEVENTF_KEYUP));
         }
     }
-    let n = events.len() as u32;
-    n != 0 && unsafe { SendInput(n, events.as_ptr(), size_of::<INPUT>() as i32) == n }
+    inject(&events)
 }
 
 fn sleep_pc() -> Result<()> {
@@ -842,7 +897,7 @@ fn system(arg: &str, monitor: isize) -> Result<()> {
         keyboard(key, KEYEVENTF_EXTENDEDKEY),
         keyboard(key, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP),
     ];
-    if unsafe { SendInput(2, events.as_ptr(), size_of::<INPUT>() as i32) } != 2 {
+    if !inject(&events) {
         return Err("无法调整音量".into());
     }
     Ok(())
@@ -917,11 +972,11 @@ fn brightness(monitor: HMONITOR, up: bool) -> bool {
     }
     let delta = if up { 10 } else { -10 };
     Command::new("powershell.exe").creation_flags(CREATE_NO_WINDOW)
-        .env("UTOOLS_MONITOR", id.unwrap_or_default())
+        .env("ZHUOQUE_MONITOR", id.unwrap_or_default())
         .args(["-NoProfile", "-NonInteractive", "-Command"])
         .arg(format!(r#"$ErrorActionPreference='Stop'
 $b=@(Get-WmiObject -Namespace root\wmi -Class WmiMonitorBrightness -Filter 'Active=true' |
-    Where-Object {{ !$env:UTOOLS_MONITOR -or ($_.InstanceName -replace '_\d+$','') -eq $env:UTOOLS_MONITOR }})
+    Where-Object {{ !$env:ZHUOQUE_MONITOR -or ($_.InstanceName -replace '_\d+$','') -eq $env:ZHUOQUE_MONITOR }})
 if ($b.Count -ne 1) {{exit 1}}
 $m=Get-WmiObject -Namespace root\wmi -Class WmiMonitorBrightnessMethods -Filter 'Active=true' |
     Where-Object InstanceName -eq $b[0].InstanceName
@@ -957,6 +1012,7 @@ fn is_app_window(exe: &str, class: &str) -> bool {
 fn can_manage_window(hwnd: HWND) -> bool {
     unsafe {
         IsWindowVisible(hwnd) != 0
+            && !ignores_mouse(hwnd)
             && hwnd != GetShellWindow()
             && hwnd != GetDesktopWindow()
             && program(hwnd).is_some_and(|exe| is_app_window(&exe, &window_class(hwnd)))
@@ -980,10 +1036,11 @@ pub fn hotkey(host: Host, action: Action) {
             window: hwnd as isize,
             monitor: monitor as isize,
         },
+        ScreenLock::acquire(),
     );
 }
 
-fn run_hotkey(host: Host, action: Action, target: Target) {
+fn run_hotkey(host: Host, action: Action, target: Target, lock: Option<ScreenLock>) {
     let hwnd = target.window as HWND;
     let screen = monitor_rect(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) });
     if screen.is_some_and(|screen| fullscreen(hwnd, screen)) {
@@ -1002,18 +1059,23 @@ fn run_hotkey(host: Host, action: Action, target: Target) {
         {
             host.after(20, move |host| {
                 if unsafe { GetForegroundWindow() } as isize == target.window {
-                    run_hotkey(host, action, target);
+                    run_hotkey(host, action, target, lock);
                 }
             });
             return;
         }
     }
-    execute(host, target, action.commands.into_iter());
+    execute(host, target, action.commands.into_iter(), lock);
 }
 
-fn execute(host: Host, target: Target, mut commands: std::vec::IntoIter<Vec<String>>) {
+fn execute(
+    host: Host,
+    target: Target,
+    mut commands: std::vec::IntoIter<Vec<String>>,
+    lock: Option<ScreenLock>,
+) {
     let hwnd = target.window as HWND;
-    if unsafe { !GetPropW(hwnd, w!("UTools.Pin")).is_null() } {
+    if unsafe { !GetPropW(hwnd, w!("ZhuoQue.Pin")).is_null() } {
         return;
     }
     while let Some(row) = commands.next() {
@@ -1022,7 +1084,7 @@ fn execute(host: Host, target: Target, mut commands: std::vec::IntoIter<Vec<Stri
             match row[0].as_str() {
                 "Delay" => {
                     host.after(arg.parse().unwrap(), move |host| {
-                        execute(host, target, commands)
+                        execute(host, target, commands, lock)
                     });
                     return;
                 }
@@ -1057,6 +1119,7 @@ fn execute(host: Host, target: Target, mut commands: std::vec::IntoIter<Vec<Stri
                     "Close" => {
                         PostMessageW(hwnd, WM_CLOSE, 0, 0);
                     }
+                    _ if !GetPropW(hwnd, crate::utils::IGNORE_RESIZE).is_null() => {}
                     _ => {
                         let mode = if arg == "Minimize" {
                             SW_MINIMIZE
@@ -1084,10 +1147,12 @@ fn execute(host: Host, target: Target, mut commands: std::vec::IntoIter<Vec<Stri
                 }
                 "Execute" | "OpenUrl" | "Internal" | "System" => match &host {
                     Host::Helper(out) => {
-                        let more = commands.len() != 0 && !(row[0] == "Internal" && arg == "Exit");
+                        // 最后一条交给主进程的指令也要等执行结束再允许穿屏。
+                        let wait = (lock.is_some() || commands.len() != 0)
+                            && !(row[0] == "Internal" && arg == "Exit");
                         let next = host.clone();
-                        out.command(target.monitor, row, more, move || {
-                            execute(next, target, commands)
+                        out.command(target.monitor, row, wait, move || {
+                            execute(next, target, commands, lock)
                         });
                         return;
                     }
@@ -1155,222 +1220,5 @@ pub fn app_command(tray: &AppTray, monitor: isize, row: &[String]) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn stroke() -> Stroke {
-        Stroke {
-            config: Arc::default(),
-            target: Target::default(),
-            group: None,
-            screen: RECT::default(),
-            points: vec![(100., 100.)],
-            cursor: (100., 100.),
-            length: 0.,
-            last: Instant::now(),
-            dirty: false,
-            released: None,
-        }
-    }
-
-    #[test]
-    fn shake_needs_quick_reversals() {
-        let mut shake = Shake {
-            anchor: POINT::default(),
-            direction: 0,
-            turns: 0,
-            start: Instant::now(),
-        };
-        for x in [3, -2, 32, 64, 96, 64, 96] {
-            assert!(!shake.moved(POINT { x, y: 0 }));
-        }
-        shake.start -= Duration::from_secs(1);
-        for x in [64, 96, 64] {
-            assert!(!shake.moved(POINT { x, y: 0 }));
-        }
-        assert!(shake.moved(POINT { x: 96, y: 0 }));
-    }
-
-    #[test]
-    fn edge_directions_and_corner_reentry() {
-        let screen = RECT {
-            left: -1920,
-            top: -240,
-            right: 0,
-            bottom: 840,
-        };
-        let mut zones = Zones::default();
-        for (edge, (x, y)) in [(-1920, 0), (-1, 0), (-50, -240), (-50, 839)]
-            .into_iter()
-            .enumerate()
-        {
-            let p = POINT { x, y };
-            assert_eq!(zones.hit(screen, p, WM_MOUSEWHEEL, 120), Some((edge, 0)));
-            assert_eq!(zones.hit(screen, p, WM_MOUSEWHEEL, -120), Some((edge, 1)));
-            assert_eq!(zones.hit(screen, p, WM_MBUTTONDOWN, 0), Some((edge, 2)));
-            assert_eq!(zones.hit(screen, p, WM_MOUSEMOVE, 0), None);
-        }
-        let inside = POINT { x: -6, y: -235 };
-        assert_eq!(zones.hit(screen, inside, WM_MOUSEWHEEL, 120), None);
-        for (i, (x, y)) in [(-1920, -240), (-1, -240), (-1920, 839), (-1, 839)]
-            .into_iter()
-            .enumerate()
-        {
-            let p = POINT { x, y };
-            let near = POINT {
-                x: x + if i % 2 == 0 { 2 } else { -2 },
-                y: y + if i < 2 { 2 } else { -2 },
-            };
-            assert_eq!(zones.hit(screen, near, WM_MOUSEWHEEL, 120), None);
-            let mut moved = |p| zones.hit(screen, p, WM_MOUSEMOVE, 0);
-            assert_eq!(moved(near), Some((i + 4, 0)));
-            assert_eq!(moved(p), None);
-            assert_eq!(moved(near), None);
-            assert_eq!(moved(inside), None);
-            assert_eq!(moved(p), Some((i + 4, 0)));
-        }
-        assert_eq!(zones.ticks(0, 60), 0);
-        assert_eq!(zones.ticks(1, 60), 0);
-        assert_eq!(zones.ticks(1, 60), 1);
-        assert_eq!(zones.ticks(1, -240), 2);
-    }
-
-    #[test]
-    fn window_commands_skip_shell_surfaces() {
-        for class in [
-            "Progman",
-            "WorkerW",
-            "Shell_TrayWnd",
-            "Shell_SecondaryTrayWnd",
-            "NotifyIconOverflowWindow",
-            "TopLevelWindowForOverflowXamlIsland",
-        ] {
-            assert!(!is_app_window("Explorer.EXE", class), "{class}");
-        }
-        let core = "Windows.UI.Core.CoreWindow";
-        assert!(!is_app_window("StartMenuExperienceHost.exe", core));
-        assert!(!is_app_window("SearchHost.exe", core));
-        assert!(!is_app_window("app.exe", "#32768"));
-        assert!(is_app_window("explorer.exe", "CabinetWClass"));
-        assert!(is_app_window("app.exe", core));
-    }
-
-    #[test]
-    fn own_window_uses_normal_program_rules() {
-        let hwnd = unsafe {
-            CreateWindowExW(
-                0,
-                w!("STATIC"),
-                w!("UTools"),
-                0,
-                0,
-                0,
-                0,
-                0,
-                HWND_MESSAGE,
-                null_mut(),
-                GetModuleHandleW(null()),
-                null(),
-            )
-        };
-        assert!(!hwnd.is_null());
-        let exe = program(hwnd);
-        unsafe {
-            DestroyWindow(hwnd);
-        }
-        let exe = exe.unwrap();
-        let mut config = Config::default();
-        assert!(config.allows(&exe, "UTools"));
-        config.excluded.push(exe.clone());
-        assert!(!config.allows(&exe, "UTools"));
-    }
-
-    #[test]
-    fn sampling_depends_on_distance_not_event_rate() {
-        let mut a = stroke();
-        let mut b = stroke();
-        for x in 101..=142 {
-            a.move_to((x as f32, 100.));
-        }
-        b.move_to((142., 100.));
-        assert_eq!(a.points, b.points);
-        assert_eq!(a.points.len(), 11);
-        assert_eq!(a.action().unwrap().sign, "RIGHT");
-
-        a.dirty = false;
-        let last = a.last;
-        a.move_to((142., 100.));
-        assert_eq!(a.last, last);
-        assert!(!a.dirty);
-        a.move_to((142., 101.));
-        assert!(!a.dirty);
-        a.move_to((142., 102.));
-        assert_eq!(a.points.last(), Some(&(142., 102.)));
-        assert!(a.dirty);
-    }
-
-    #[test]
-    fn short_trigger_keeps_the_same_grid() {
-        let mut s = stroke();
-        Arc::make_mut(&mut s.config).distance = 1;
-        s.move_to((101., 100.));
-        assert_eq!(s.points.last(), Some(&(101., 100.)));
-        s.move_to((109., 100.));
-        assert_eq!(&s.points[2..], &[(104., 100.), (108., 100.)]);
-    }
-
-    #[test]
-    fn long_strokes_keep_their_prefix_and_stop_at_the_limit() {
-        let mut s = stroke();
-        s.move_to((1100., 100.));
-        let prefix = s.points.clone();
-        for _ in 0..2 {
-            s.move_to((100., 100.));
-            s.move_to((1100., 100.));
-        }
-        assert_eq!(s.length, MAX_LENGTH);
-        assert!(s.points.starts_with(&prefix));
-        assert_eq!(s.points.last(), Some(&(196., 100.)));
-        assert_eq!(s.points.len(), (MAX_LENGTH / SAMPLE_STEP) as usize + 1);
-        s.dirty = false;
-        s.move_to((1500., 400.));
-        assert!(!s.dirty);
-        assert_eq!(s.points.last(), Some(&(196., 100.)));
-    }
-
-    #[test]
-    fn click_drag_and_timeout_are_distinct() {
-        let state = || {
-            let s = stroke();
-            State {
-                config: s.config.clone(),
-                dispatch: Arc::new(|_| {}),
-                zones: Default::default(),
-                stroke: Some(s),
-                timer: 0,
-                cancelled: false,
-            }
-        };
-        let mut click = state();
-        let s = click.stroke.as_mut().unwrap();
-        s.move_to((106., 103.));
-        s.released = Some(Instant::now());
-        assert!(matches!(click.tick(), Event::Click(true)));
-
-        let mut drag = state();
-        drag.input(WM_MOUSEMOVE, POINT { x: 100, y: 20 }, 0);
-        assert!(matches!(drag.tick(), Event::Draw(_)));
-        let s = drag.stroke.as_mut().unwrap();
-        let timeout = Duration::from_millis(s.config.timeout as u64);
-        s.last -= timeout * 2;
-        s.released = Some(s.last + timeout - Duration::from_millis(1));
-        assert!(matches!(drag.tick(),Event::End(Some((_,a))) if a.sign=="UP"));
-
-        let mut paused = state();
-        paused.input(WM_MOUSEMOVE, POINT { x: 125, y: 100 }, 0);
-        paused.stroke.as_mut().unwrap().last -= timeout;
-        assert!(matches!(paused.tick(), Event::End(None)));
-        assert!(paused.input(WM_RBUTTONUP, POINT { x: 125, y: 100 }, 0));
-        assert!(matches!(paused.tick(), Event::Idle));
-    }
-}
+#[path = "tests/native.rs"]
+mod tests;

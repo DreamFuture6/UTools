@@ -43,6 +43,11 @@ export struct ActionRowData {
 export struct TargetApp { exe: string, caption: string }
 export struct Instruction { op: int, arg: string, extra: string, options: [string], choice: int }
 
+component SettingInput inherits LineEdit {
+    min-width: 160 * Theme.unit;
+    min-height: 32 * Theme.unit;
+}
+
 export global MouseSettings {
     in property <GesturePrefs> prefs;
     in property <[GestureIcon]> icons;
@@ -56,11 +61,12 @@ export global MouseSettings {
     callback refresh();
     callback option(int, int);
     callback edit-action(int);
-    callback modify-action(int, int);
+    callback move-action(int, int);
+    callback remove-action(int, string);
     callback toggle-action(int);
     callback reset-actions();
     callback edit-group(int);
-    callback remove-group();
+    callback remove-group(string);
     callback windows() -> [TargetApp];
     callback exclude(string);
     callback remove-rule(string);
@@ -75,7 +81,7 @@ component Symbol inherits Rectangle {
         fit: fill;
         commands: root.icon.path;
         stroke: Theme.accent;
-        stroke-width: clamp(root.width * 0.065, 2px, 6px);
+        stroke-width: clamp(root.width * 0.065, 2 * Theme.unit, 6 * Theme.unit);
         stroke-line-cap: round;
         stroke-line-join: round;
     }
@@ -96,22 +102,25 @@ export component Tabs inherits Rectangle {
     in property <[string]> items;
     in property <int> current;
     callback selected(int);
-    height: 36px;
+    height: 36 * Theme.unit;
     background: Theme.button-hover;
-    border-radius: 8px;
+    border-radius: 8 * Theme.unit;
 
     HorizontalLayout {
-        padding: 3px;
-        spacing: 2px;
+        padding: 3 * Theme.unit;
+        spacing: 2 * Theme.unit;
         for name[i] in root.items: Rectangle {
+            // 按可用空间等分，选中文字加粗时不重新分配宽度。
+            min-width: 0px;
+            preferred-width: 0px;
             horizontal-stretch: 1;
-            border-radius: 6px;
+            border-radius: 6 * Theme.unit;
             background: root.current == i ? Theme.surface : tap.has-hover ? Theme.button-hover : transparent;
 
             Label {
                 width: 100%;
                 text: name;
-                font-size: 13px;
+                font-size: Theme.control-font-size;
                 font-weight: root.current == i ? 700 : 400;
                 color: root.current == i ? Theme.accent : Theme.foreground;
                 horizontal-alignment: center;
@@ -127,16 +136,16 @@ export component Tabs inherits Rectangle {
 component Link inherits Rectangle {
     in property <string> text;
     callback clicked <=> tap.clicked;
-    width: max(28px, title.preferred-width + 12px);
-    height: 30px;
-    border-radius: 5px;
+    width: max(28 * Theme.unit, title.preferred-width + 12 * Theme.unit);
+    height: 30 * Theme.unit;
+    border-radius: 5 * Theme.unit;
     background: tap.has-hover ? Theme.button-hover : transparent;
 
     title := Label {
         width: 100%;
         horizontal-alignment: center;
         text: root.text;
-        font-size: 13px;
+        font-size: Theme.control-font-size;
         color: Theme.accent;
     }
 
@@ -147,7 +156,7 @@ component MoveButtons inherits HorizontalLayout {
     in property <int> index;
     in property <int> count;
     callback moved(int);
-    spacing: 4px;
+    spacing: 4 * Theme.unit;
 
     for delta in [-1, 1]: ToolButton {
         tip: delta < 0 ? "上移" : "下移";
@@ -162,14 +171,14 @@ component EditButton inherits ToolButton {
     commands: "M4 16 L16.5 3.5 Q18 2 19.5 3.5 L21 5 Q22 6 20.5 7.5 L8 20 L3 21 Z M14 6 L18 10";
 }
 
-component DeleteButton inherits ToolButton {
+export component DeleteButton inherits ToolButton {
     tip: "删除";
     icon-color: Theme.danger;
     commands: "M3 6 H21 M9 6 V3 H15 V6 M5 6 L6 20 Q6 21 7 21 H17 Q18 21 18 20 L19 6 M10 10 V17 M14 10 V17";
 }
 
 component Card inherits Rectangle {
-    border-radius: 9px;
+    border-radius: 9 * Theme.unit;
     border-width: 1px;
     border-color: Theme.divider;
     background: Theme.surface;
@@ -195,8 +204,8 @@ component AppPicker inherits Rectangle {
     property <[TargetApp]> apps;
     callback query() -> [TargetApp];
     callback picked(string);
-    width: 110px;
-    height: 34px;
+    width: 110 * Theme.unit;
+    height: 34 * Theme.unit;
 
     ActionButton {
         text: "从窗口添加";
@@ -208,9 +217,9 @@ component AppPicker inherits Rectangle {
 
     picker := PopupWindow {
         x: root.width - self.width;
-        y: root.height + 4px;
-        width: root.by-window ? 410px : 320px;
-        height: min(252px, max(1, root.apps.length) * 48px + 12px);
+        y: root.height + 4 * Theme.unit;
+        width: (root.by-window ? 410 : 320) * Theme.unit;
+        height: min(252, max(1, root.apps.length) * 48 + 12) * Theme.unit;
         close-policy: close-on-click-outside;
 
         Card {
@@ -220,15 +229,15 @@ component AppPicker inherits Rectangle {
                 horizontal-alignment: center;
             }
             RowList {
-                padding: 5px;
+                padding: 5 * Theme.unit;
                 for app in root.apps: Rectangle {
-                    height: 48px;
-                    border-radius: 5px;
+                    height: 48 * Theme.unit;
+                    border-radius: 5 * Theme.unit;
                     background: row.has-hover && !root.by-window ? Theme.button-hover : transparent;
 
                     HorizontalLayout {
-                        padding-left: 8px;
-                        padding-right: 8px;
+                        padding-left: 8 * Theme.unit;
+                        padding-right: 8 * Theme.unit;
                         cross-axis-alignment: center;
 
                         VerticalLayout {
@@ -274,11 +283,11 @@ export component ActionList inherits VerticalLayout {
     in property <string> add-label;
     in property <bool> can-reset;
     alignment: start;
-    spacing: 7px;
+    spacing: 7 * Theme.unit;
 
     HorizontalLayout {
         cross-axis-alignment: center;
-        spacing: 8px;
+        spacing: 8 * Theme.unit;
 
         Hint {
             text: root.hint;
@@ -299,46 +308,46 @@ export component ActionList inherits VerticalLayout {
     }
 
     if MouseSettings.actions.length == 0 && root.empty-hint != "": Hint {
-        height: 64px;
+        height: 64 * Theme.unit;
         text: root.empty-hint;
         horizontal-alignment: center;
     }
     for item[i] in MouseSettings.actions: Card {
-        height: root.kind == 2 ? 90px : 64px;
+        height: (root.kind == 2 ? 90 : 64) * Theme.unit;
 
         HorizontalLayout {
-            padding-left: 12px;
-            padding-right: 10px;
-            spacing: 7px;
+            padding-left: 12 * Theme.unit;
+            padding-right: 10 * Theme.unit;
+            spacing: 7 * Theme.unit;
             cross-axis-alignment: center;
 
             if root.kind == 0: Symbol {
-                width: 36px;
-                height: 36px;
+                width: 36 * Theme.unit;
+                height: 36 * Theme.unit;
                 icon: MouseSettings.icons[item.sign];
             }
             if root.kind >= 2: VerticalLayout {
-                width: root.kind == 2 ? 52px : 36px;
+                width: (root.kind == 2 ? 52 : 36) * Theme.unit;
                 alignment: center;
                 cross-axis-alignment: center;
-                spacing: 12px;
+                spacing: 12 * Theme.unit;
                 if root.kind == 2: Label {
                     text: item.title;
                     font-weight: 600;
                     horizontal-alignment: center;
                 }
                 Rectangle {
-                    width: 36px;
-                    height: 28px;
+                    width: 36 * Theme.unit;
+                    height: 28 * Theme.unit;
                     border-width: 1px;
-                    border-radius: 4px;
+                    border-radius: 4 * Theme.unit;
                     border-color: Theme.icon-disabled;
 
                     Path {
                         viewbox-width: 36;
                         viewbox-height: 28;
                         stroke: Theme.accent;
-                        stroke-width: 3px;
+                        stroke-width: 3 * Theme.unit;
                         stroke-line-cap: round;
                         stroke-line-join: round;
                         commands: ["M1 5V23", "M35 5V23", "M6 1H30", "M6 27H30",
@@ -349,14 +358,14 @@ export component ActionList inherits VerticalLayout {
 
             if root.kind == 2: VerticalLayout {
                 alignment: center;
-                padding-left: 10px;
-                spacing: 6px;
+                padding-left: 10 * Theme.unit;
+                spacing: 6 * Theme.unit;
                 for command[j] in item.edge-actions: HorizontalLayout {
-                    spacing: 10px;
-                    height: 18px;
+                    spacing: 10 * Theme.unit;
+                    height: 18 * Theme.unit;
                     Label {
-                        width: 32px;
-                        font-size: 13px;
+                        width: 32 * Theme.unit;
+                        font-size: Theme.control-font-size;
                         text: ["上滚", "下滚", "中键"][j];
                     }
                     Hint { text: command; overflow: elide; }
@@ -364,8 +373,8 @@ export component ActionList inherits VerticalLayout {
             }
             if root.kind != 2: VerticalLayout {
                 alignment: center;
-                padding-left: root.kind == 1 ? 0px : 10px;
-                spacing: 3px;
+                padding-left: root.kind == 1 ? 0px : 10 * Theme.unit;
+                spacing: 3 * Theme.unit;
 
                 Label {
                     text: root.kind == 1 ? item.key + (item.conflict ? "（已被占用）" : "") + "   " + item.title : item.title;
@@ -383,7 +392,7 @@ export component ActionList inherits VerticalLayout {
             if root.kind < 2: MoveButtons {
                 index: i;
                 count: MouseSettings.actions.length;
-                moved(delta) => { MouseSettings.modify-action(i, delta); }
+                moved(delta) => { MouseSettings.move-action(i, delta); }
             }
 
             EditButton {
@@ -391,7 +400,7 @@ export component ActionList inherits VerticalLayout {
             }
 
             if root.kind < 2: DeleteButton {
-                clicked => { MouseSettings.modify-action(i, 0); }
+                clicked => { MouseSettings.remove-action(i, item.title); }
             }
 
             Switch {
@@ -404,7 +413,7 @@ export component ActionList inherits VerticalLayout {
 
 export component MousePanel inherits VerticalLayout {
     alignment: start;
-    spacing: 14px;
+    spacing: 12 * Theme.unit;
     init => { MouseSettings.refresh(); }
 
     Tabs {
@@ -423,7 +432,7 @@ export component MousePanel inherits VerticalLayout {
     }
 
     if MouseSettings.tab == 0: VerticalLayout {
-        spacing: 10px;
+        spacing: 12 * Theme.unit;
 
         ToggleRow {
             title: "启用鼠标手势";
@@ -499,10 +508,10 @@ export component MousePanel inherits VerticalLayout {
         }
     }
     if MouseSettings.tab == 2: VerticalLayout {
-        spacing: 8px;
+        spacing: 8 * Theme.unit;
 
         HorizontalLayout {
-            spacing: 6px;
+            spacing: 6 * Theme.unit;
             cross-axis-alignment: center;
             if MouseSettings.groups.length > 0: SettingCombo {
                 model: MouseSettings.groups;
@@ -520,7 +529,7 @@ export component MousePanel inherits VerticalLayout {
             }
             if MouseSettings.groups.length > 0: DeleteButton {
                 tip: "删除分组";
-                clicked => { MouseSettings.remove-group(); }
+                clicked => { MouseSettings.remove-group(MouseSettings.groups[MouseSettings.group]); }
             }
             ActionButton {
                 text: "新建分组";
@@ -540,12 +549,12 @@ export component MousePanel inherits VerticalLayout {
         can-reset: MouseSettings.tab == 1;
     }
     if MouseSettings.tab == 3: VerticalLayout {
-        spacing: 10px;
+        spacing: 10 * Theme.unit;
 
         HorizontalLayout {
-            spacing: 8px;
+            spacing: 8 * Theme.unit;
 
-            LineEdit {
+            SettingInput {
                 text <=> MouseSettings.search;
                 placeholder-text: "搜索程序或窗口标题";
                 edited(_) => { MouseSettings.refresh(); }
@@ -559,9 +568,9 @@ export component MousePanel inherits VerticalLayout {
         }
 
         HorizontalLayout {
-            spacing: 8px;
+            spacing: 8 * Theme.unit;
 
-            exclude := LineEdit {
+            exclude := SettingInput {
                 placeholder-text: "程序.exe 或 程序.exe|标题关键词";
                 accepted(_) => { add-exclusion.clicked(); }
             }
@@ -577,11 +586,11 @@ export component MousePanel inherits VerticalLayout {
         }
 
         for rule in MouseSettings.excluded: Card {
-            height: 44px;
+            height: 44 * Theme.unit;
 
             HorizontalLayout {
-                padding-left: 14px;
-                padding-right: 8px;
+                padding-left: 14 * Theme.unit;
+                padding-right: 8 * Theme.unit;
                 cross-axis-alignment: center;
 
                 Label {
@@ -595,18 +604,18 @@ export component MousePanel inherits VerticalLayout {
             }
         }
         if MouseSettings.excluded.length == 0: Hint {
-            height: 60px;
+            height: 60 * Theme.unit;
             horizontal-alignment: center;
             text: MouseSettings.search == "" ? "暂无排除程序" : "未找到匹配项";
         }
     }
     if MouseSettings.tab == 4: VerticalLayout {
-        spacing: 10px;
+        spacing: 10 * Theme.unit;
         for row in 7: HorizontalLayout {
-            spacing: 10px;
+            spacing: 10 * Theme.unit;
             for col in 4: Card {
                 property <GestureIcon> sign: MouseSettings.icons[row * 4 + col];
-                width: (root.width - 30px) / 4;
+                width: (root.width - 30 * Theme.unit) / 4;
                 height: self.width;
 
                 Symbol {
@@ -619,10 +628,10 @@ export component MousePanel inherits VerticalLayout {
                 Label {
                     text: parent.sign.name;
                     y: parent.height * 0.73;
-                    height: 20px;
+                    height: 20 * Theme.unit;
                     width: 100%;
                     horizontal-alignment: center;
-                    font-size: 12px;
+                    font-size: 12 * Theme.unit;
                     font-weight: 600;
                 }
             }
@@ -634,18 +643,18 @@ export component MousePanel inherits VerticalLayout {
 component GestureSelect inherits Card {
     in property <[GestureIcon]> icons;
     in-out property <int> choice;
-    height: 44px;
+    height: 44 * Theme.unit;
     border-color: tap.has-hover ? Theme.accent : Theme.border;
 
     HorizontalLayout {
-        padding-left: 12px;
-        padding-right: 14px;
+        padding-left: 12 * Theme.unit;
+        padding-right: 14 * Theme.unit;
         cross-axis-alignment: center;
-        spacing: 10px;
+        spacing: 10 * Theme.unit;
 
         Symbol {
-            width: 30px;
-            height: 30px;
+            width: 30 * Theme.unit;
+            height: 30 * Theme.unit;
             icon: root.icons[root.choice];
         }
 
@@ -656,13 +665,13 @@ component GestureSelect inherits Card {
         Rectangle { }
 
         Path {
-            width: 12px;
-            height: 7px;
+            width: 12 * Theme.unit;
+            height: 7 * Theme.unit;
             viewbox-width: 12;
             viewbox-height: 7;
             commands: "M1 1L6 6L11 1";
             stroke: Theme.foreground;
-            stroke-width: 1.5px;
+            stroke-width: 1.5 * Theme.unit;
         }
     }
 
@@ -671,29 +680,29 @@ component GestureSelect inherits Card {
     }
 
     menu := PopupWindow {
-        y: root.height + 4px;
+        y: root.height + 4 * Theme.unit;
         width: root.width;
-        height: min(286px, root.icons.length * 44px + 10px);
+        height: min(286, root.icons.length * 44 + 10) * Theme.unit;
         close-policy: close-on-click-outside;
 
         Card {
             background: Theme.background;
 
             RowList {
-                padding: 5px;
+                padding: 5 * Theme.unit;
                 for sign[i] in root.icons: Rectangle {
-                    height: 44px;
-                    border-radius: 6px;
+                    height: 44 * Theme.unit;
+                    border-radius: 6 * Theme.unit;
                     background: item.has-hover ? Theme.button-hover : root.choice == i ? Theme.button-checked : transparent;
 
                     HorizontalLayout {
-                        padding-left: 10px;
+                        padding-left: 10 * Theme.unit;
                         cross-axis-alignment: center;
-                        spacing: 10px;
+                        spacing: 10 * Theme.unit;
 
                         Symbol {
-                            width: 32px;
-                            height: 32px;
+                            width: 32 * Theme.unit;
+                            height: 32 * Theme.unit;
                             icon: sign;
                         }
 
@@ -713,10 +722,11 @@ component GestureSelect inherits Card {
 
 component FieldLabel inherits Label {
     font-weight: 600;
-    height: 24px;
+    height: 24 * Theme.unit;
 }
 
 component EditorDialog inherits Window {
+    default-font-size: Theme.control-font-size;
     icon: @image-url("../assets/icon.png");
     background: Theme.background;
     callback submit() -> bool;
@@ -726,13 +736,13 @@ component EditorDialog inherits Window {
     }
 
     VerticalLayout {
-        padding: 22px;
-        spacing: 10px;
+        padding: 22 * Theme.unit;
+        spacing: 10 * Theme.unit;
         @children
 
         HorizontalLayout {
             alignment: end;
-            spacing: 10px;
+            spacing: 10 * Theme.unit;
 
             ActionButton {
                 text: "取消";
@@ -757,8 +767,8 @@ export component GestureDialog inherits EditorDialog {
     callback record();
     callback select-direction(int);
     title: root.kind == 0 ? "手势动作" : root.kind == 1 ? "全局热键" : root.action-name;
-    width: 578px;
-    height: 466px;
+    width: 578 * Theme.unit;
+    height: 466 * Theme.unit;
     in property <[GestureIcon]> icons;
     in property <[string]> operations;
     in-out property <int> choice;
@@ -772,7 +782,7 @@ export component GestureDialog inherits EditorDialog {
     callback new-step(int) -> Instruction;
 
     HorizontalLayout {
-        spacing: 12px;
+        spacing: 12 * Theme.unit;
         cross-axis-alignment: center;
 
         if root.kind < 2: FieldLabel {
@@ -780,14 +790,14 @@ export component GestureDialog inherits EditorDialog {
         }
 
         if root.kind == 0: GestureSelect {
-            width: 198px;
+            width: 198 * Theme.unit;
             icons: root.icons;
             choice <=> root.choice;
         }
 
         if root.kind == 1: KeyBox {
-            width: 198px;
-            height: 44px;
+            width: 198 * Theme.unit;
+            height: 44 * Theme.unit;
             editing: root.pending != "";
             value: self.editing ? root.pending : root.hotkey == "" ? "点击录入热键" : root.hotkey;
             edit => { root.record(); }
@@ -796,19 +806,19 @@ export component GestureDialog inherits EditorDialog {
             text: "名称";
         }
 
-        if root.kind < 2: LineEdit {
-            height: 44px;
+        if root.kind < 2: SettingInput {
+            height: 44 * Theme.unit;
             text <=> root.action-name;
             placeholder-text: "动作名称";
         }
         if root.kind >= 2: Label {
             text: root.action-name;
             font-weight: 600;
-            font-size: 16px;
+            font-size: 16 * Theme.unit;
         }
         if root.kind == 2: Tabs {
             items: ["向上滚动", "向下滚动", "按下中键"];
-            width: 330px;
+            width: 330 * Theme.unit;
             selected(i) => { root.select-direction(i); }
             current: root.direction;
         }
@@ -824,7 +834,7 @@ export component GestureDialog inherits EditorDialog {
         Rectangle { }
 
         Tabs {
-            width: 156px;
+            width: 156 * Theme.unit;
             items: ["UI", "代码"];
             current: root.raw-mode ? 1 : 0;
             selected(i) => { root.mode(i == 1); }
@@ -832,29 +842,29 @@ export component GestureDialog inherits EditorDialog {
     }
 
     if !root.raw-mode: VerticalLayout {
-        spacing: 8px;
+        spacing: 8 * Theme.unit;
 
         RowList {
-            row-spacing: 7px;
+            row-spacing: 7 * Theme.unit;
             for step[i] in root.steps: Card {
-                height: step.op == 5 ? 90px : 52px;
+                height: (step.op == 5 ? 90 : 52) * Theme.unit;
 
                 VerticalLayout {
-                    padding: 9px;
-                    spacing: 4px;
+                    padding: 9 * Theme.unit;
+                    spacing: 4 * Theme.unit;
 
                     HorizontalLayout {
-                        spacing: 4px;
+                        spacing: 4 * Theme.unit;
                         cross-axis-alignment: center;
 
                         Hint {
                             text: i + 1;
-                            width: 20px;
+                            width: 20 * Theme.unit;
                             horizontal-alignment: center;
                         }
 
                         SettingCombo {
-                            width: 142px;
+                            width: 142 * Theme.unit;
                             model: root.operations;
                             current-index: step.op;
                             selected(_) => { step = root.new-step(self.current-index); root.validate(); }
@@ -865,7 +875,7 @@ export component GestureDialog inherits EditorDialog {
                             current-index: step.choice;
                             selected(_) => { step.choice = self.current-index; root.validate(); }
                         }
-                        if step.options.length == 0: LineEdit {
+                        if step.options.length == 0: SettingInput {
                             text: step.arg;
                             placeholder-text: step.op == 0 ? "如 Ctrl+Shift+T" : step.op == 5 ? "程序路径" : step.op == 6 ? "如 https://example.com" : step.op == 7 ? "要输入的文字" : "毫秒";
                             edited(s) => { step.arg = s; root.validate(); }
@@ -888,9 +898,9 @@ export component GestureDialog inherits EditorDialog {
                     }
 
                     if step.op == 5: HorizontalLayout {
-                        padding-left: 24px;
+                        padding-left: 24 * Theme.unit;
 
-                        LineEdit {
+                        SettingInput {
                             text: step.extra;
                             placeholder-text: "启动参数（可选）";
                             edited(s) => { step.extra = s; root.validate(); }
@@ -916,7 +926,7 @@ export component GestureDialog inherits EditorDialog {
         }
     }
     if root.raw-mode: VerticalLayout {
-        spacing: 8px;
+        spacing: 8 * Theme.unit;
 
         TextEdit {
             text <=> root.raw;
@@ -930,7 +940,7 @@ export component GestureDialog inherits EditorDialog {
     Hint {
         text: root.problem == "" ? "指令有效" : root.problem;
         color: root.problem == "" ? Theme.accent : Theme.danger;
-        height: 34px;
+        height: 34 * Theme.unit;
         wrap: word-wrap;
     }
 }
@@ -938,8 +948,8 @@ export component GestureDialog inherits EditorDialog {
 export component GroupDialog inherits EditorDialog {
     callback save <=> root.submit;
     title: "应用分组";
-    width: 480px;
-    height: 396px;
+    width: 480 * Theme.unit;
+    height: 396 * Theme.unit;
     in-out property <string> group-name;
     in-out property <string> programs;
     in property <string> problem;
@@ -949,7 +959,7 @@ export component GroupDialog inherits EditorDialog {
         text: "分组名称";
     }
 
-    LineEdit {
+    SettingInput {
         text <=> root.group-name;
         placeholder-text: "例如 浏览器";
     }
@@ -977,7 +987,7 @@ export component GroupDialog inherits EditorDialog {
     if root.problem != "": Hint {
         text: root.problem;
         color: Theme.danger;
-        height: 22px;
+        height: 22 * Theme.unit;
         overflow: elide;
     }
 }

@@ -4,6 +4,7 @@
 
 # 应用运行时数据
 /settings.json
+/settings.dat
 /cache/
 /instance.lock
 

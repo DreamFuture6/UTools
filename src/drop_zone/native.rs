@@ -27,7 +27,7 @@ use windows_sys::Win32::UI::{
     Input::KeyboardAndMouse::{GetAsyncKeyState, GetCapture, VK_LBUTTON},
     Shell::{DragQueryFileW, ShellExecuteW},
     WindowsAndMessaging::{
-        GetCursorPos, IDC_SIZEALL, LoadCursorW, SendMessageW, SetCursor, SetPropW, WM_LBUTTONUP,
+        GetCursorPos, IDC_SIZEALL, LoadCursorW, SendMessageW, SetCursor, WM_LBUTTONUP,
         WindowFromPoint,
     },
 };
@@ -51,8 +51,8 @@ pub fn register(window: &Window, ui: &DropZone, zone: &Rc<Zone>) -> crate::Resul
     unsafe {
         let _ = RevokeDragDrop(hwnd);
         RegisterDragDrop(hwnd, &target)?;
-        SetPropW(hwnd.0, windows_sys::core::w!("UTools.DropZone"), hwnd.0);
     }
+    crate::utils::exclude_global_mouse(hwnd);
     let (zone, weak) = (zone.clone(), ui.as_weak());
     ui.on_drag_out(move |index| {
         let (zone, weak) = (zone.clone(), weak.clone());
@@ -341,31 +341,6 @@ impl IDropTarget_Impl for Target_Impl {
     }
 }
 
-#[test]
-fn drag_data_round_trip() -> Result<()> {
-    unsafe {
-        OleInitialize(None)?;
-    }
-    for (kind, entry) in [
-        (CF_UNICODETEXT, Entry::Text("中文 📝\r\nsecond line".into())),
-        (CF_HDROP, Entry::Files(vec![r"C:\资料\表格 1.xlsx".into()])),
-        (
-            CF_HDROP,
-            Entry::Files(vec![r"C:\a b.txt".into(), r"D:\图片\示例.png".into()]),
-        ),
-    ] {
-        let data = data_object(encode(&entry))?;
-        let format = format(kind.0);
-        unsafe {
-            assert_eq!(data.QueryGetData(&format), S_OK);
-            let mut medium = data.GetData(&format)?;
-            let decoded = read_memory(medium.u.hGlobal, kind.0);
-            ReleaseStgMedium(&mut medium);
-            assert_eq!(decoded, Some(entry));
-        }
-    }
-    unsafe {
-        OleUninitialize();
-    }
-    Ok(())
-}
+#[cfg(test)]
+#[path = "tests/native.rs"]
+mod tests;

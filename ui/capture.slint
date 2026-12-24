@@ -29,6 +29,7 @@ export struct InkLabel {
 }
 
 export component Capture inherits Window {
+    default-font-size: Theme.control-font-size;
     no-frame: true;
     always-on-top: true;
     resize-border-width: 0px;
@@ -38,6 +39,7 @@ export component Capture inherits Window {
     /* =================================
      * 编辑工具 相关属性和定义
      * ================================= */
+    property <bool> edit-mode: false;
     in-out property <int> active-tool: 0; // 0=关闭，1=矩形，2=椭圆，3=铅笔，4=箭头，5=文字，6=序列号，7=水印，8=马赛克，9=橡皮擦
     in property <bool> can-undo: false;
     in property <bool> exporting: false;
@@ -54,7 +56,8 @@ export component Capture inherits Window {
     in-out property <bool> text-bold: false;
     in-out property <bool> text-italic: false;
     out property <string> font-name: root.font-index > 0 && root.font-index < root.font-list.length ? root.font-list[root.font-index] : "";
-    in property <[string]> font-list: ["默认字体"];
+    pure callback fonts() -> [string];
+    property <[string]> font-list: root.fonts();
     property <int> font-index: 0;
 
     in property <int> serial-next: 1;
@@ -137,7 +140,8 @@ export component Capture inherits Window {
     in property <length> work-top;
     in property <length> work-right;
     in property <length> work-bottom;
-    property <length> bars-height: root.active-tool == 0 ? 40px : 86px;
+    property <length> bar-offset: Theme.toolbar-height + 6 * Theme.unit;
+    property <length> bars-height: Theme.toolbar-height + (root.active-tool == 0 ? 0px : root.bar-offset);
 
     property <length> bars-y: max(
         root.work-top,
@@ -175,7 +179,7 @@ export component Capture inherits Window {
     in property <int> snap-mode: 2;
     callback probe(float, float);
     in property <[string]> shortcuts;
-    in property <image> magnifier-image;
+    in property <image> magnifier-image <=> sample.source;
     in property <color> pixel-color: #000000;
     in property <string> pixel-hex: "#000000";
 
@@ -184,6 +188,12 @@ export component Capture inherits Window {
         ? "rgb(\{root.pixel-color.red}, \{root.pixel-color.green}, \{root.pixel-color.blue})" : root.pixel-hex;
     property <bool> tracking: root.active-tool == 0 && !root.exporting && (capture-area.has-hover || capture-area.pressed);
     property <bool> magnifier-active: !root.quick && root.tracking && root.show-magnifier;
+
+    // 移动时将细线、边框与取样图统一对齐到物理像素。
+    pure function aligned(value: length) -> length {
+        return round(value / 1phx) * 1phx;
+    }
+    property <length> stroke: max(1phx, root.aligned(1px));
 
     callback sample-pixel(float, float);
     callback copy-color(string);
@@ -202,7 +212,8 @@ export component Capture inherits Window {
     /* =================================
      * 截图 相关属性和定义
      * ================================= */
-    in property <image> snapshot;
+    // 直接绑定图像源，隐藏窗口后清空快照时无需等到下一次绘制。
+    in property <image> snapshot <=> frozen.source;
 
     // 反向框选时两个端点可以交叉，绘制和导出只读有序边界。
     property <Point> corner-a;
@@ -234,7 +245,7 @@ export component Capture inherits Window {
     property <Point> start-max;
 
     // 边框命中范围及最小选区尺寸
-    property <length> hit-size: 6px;
+    property <length> hit-size: 6 * Theme.unit;
     property <length> min-size: 2px;
 
     // 0=取消，1=复制，2=保存，3=复制颜色值，4=固定到屏幕，5=文字识别，6=二维码
@@ -242,6 +253,7 @@ export component Capture inherits Window {
 
     in property <int> scroll-level;
     in property <int> scroll-limit;
+    in property <int> scroll-preview-fps: 15;
     callback scroll-request();
     callback selected-screen();
 
@@ -251,6 +263,7 @@ export component Capture inherits Window {
         root.edit-text = "";
         root.drawing = false;
         root.active-tool = 0;
+        root.edit-mode = false;
         root.reset-edit();
         root.selected = false;
         root.drag-mode = 0;
@@ -390,10 +403,9 @@ export component Capture inherits Window {
         focus-on-click: false;
 
         // 窗口截图
-        Image {
+        frozen := Image {
             width: 100%;
             height: 100%;
-            source: root.snapshot;
             image-fit: fill;
         }
 
@@ -498,8 +510,8 @@ export component Capture inherits Window {
 
         for i in 8: Rectangle {
             visible: root.selected && !root.quick && !root.exporting;
-            width: 6px;
-            height: 6px;
+            width: root.hit-size;
+            height: self.width;
             background: white;
             border-color: Theme.selection-border;
             border-width: 1px;
@@ -511,17 +523,17 @@ export component Capture inherits Window {
         Rectangle {
             visible: root.tracking && root.show-guides;
             x: 0px;
-            y: capture-area.mouse-y;
+            y: min(root.aligned(capture-area.mouse-y), root.height - self.height);
             width: root.width;
-            height: 1px;
+            height: root.stroke;
             background: Theme.selection-border.with-alpha(0.5);
         }
         // 垂直辅助线
         Rectangle {
             visible: root.tracking && root.show-guides;
-            x: capture-area.mouse-x;
+            x: min(root.aligned(capture-area.mouse-x), root.width - self.width);
             y: 0px;
-            width: 1px;
+            width: root.stroke;
             height: root.height;
             background: Theme.selection-border.with-alpha(0.5);
         }
@@ -683,7 +695,7 @@ export component Capture inherits Window {
             }
         }
 
-        // 一级工具栏
+        // 主功能和标注工具共用右侧操作，按需创建当前组。
         toolbar := ToolBar {
             visible: root.selected && !root.quick && !root.dragging && !root.exporting;
             limit-width: root.width - root.work-left - root.work-right;
@@ -692,87 +704,101 @@ export component Capture inherits Window {
             x: max(root.work-left, min(root.right - self.width, root.width - root.work-right - self.width));
             y: root.bars-y;
 
-            // 标注工具
-            for item in [
-                { id: 1, tip: "矩形", path: "M4 4 H20 V20 H4 Z" },
-                { id: 2, tip: "圆形 / 椭圆", path: "M21 12 A9 7 0 1 0 3 12 A9 7 0 1 0 21 12 Z" },
-                { id: 3, tip: "铅笔", path: "M3 16.5 L16.5 3 L21 7.5 L7.5 21 H3 Z M13 6.5 L17.5 11" },
-                { id: 4, tip: "箭头", path: "M4 20 L20 4 M9 4 H20 V15" },
-                { id: 5, tip: "文本", path: "M4 8.5 V5 H20 V8.5 M12 5 V21 M8 21 H16" },
-                {
-                    id: 6,
-                    tip: "序列号",
-                    path: "M21 12 A9 9 0 1 0 3 12 A9 9 0 1 0 21 12 Z M9 9 L12 7 V17 M9 17 H15"
-                },
-                {
-                    id: 7,
-                    tip: "水印",
-                    path: "M12 2 C9 5 4 10 4 15 A8 8 0 0 0 20 15 C20 10 15 5 12 2 Z"
-                },
-                {
-                    id: 8,
-                    tip: "马赛克",
-                    path: "M4 2 H9 V9 H2 V4 Q2 2 4 2 Z M15 2 H20 Q22 2 22 4 V9 H15 Z M9 9 H15 V15 H9 Z M2 15 H9 V22 H4 Q2 22 2 20 Z M15 15 H22 V20 Q22 22 20 22 H15 Z"
-                },
-                { id: 9, tip: "橡皮擦", path: "M2 15 L15 2 L23 10 L12 21 H8 Z M7 10 L15 18" }
-            ]: ToolButton {
-                exporting: root.exporting;
-                icon-filled: item.id == 8;
-                tip: item.tip;
-                commands: item.path;
-                checked: root.active-tool == item.id;
-                clicked => {
-                    root.select-tool(item.id);
+            if !root.edit-mode: HorizontalLayout {
+                spacing: 4 * Theme.unit;
+                cross-axis-alignment: center;
+
+                ToolButton {
+                    exporting: root.exporting;
+                    tip: "编辑图片";
+                    commands: "M13 3 H5 Q3 3 3 5 V19 Q3 21 5 21 H19 Q21 21 21 19 V11 M9 15 L10 11 L19 2 L22 5 L13 14 Z M16 5 L19 8";
+                    clicked => { root.edit-mode = true; }
+                }
+                ToolButton {
+                    exporting: root.exporting;
+                    tip: "文字识别";
+                    commands: "M8 3 H3 V8 M16 3 H21 V8 M3 16 V21 H8 M21 16 V21 H16 M7 17 L12 6 L17 17 M9 13 H15";
+                    clicked => { root.finish(5); }
+                }
+                ToolButton {
+                    exporting: root.exporting;
+                    tip: "长截图";
+                    commands: "M7 3 H3 V9 M17 3 H21 V9 M3 15 V21 H7 M21 15 V21 H17 M12 4 V20 M8 8 L12 4 L16 8 M8 16 L12 20 L16 16";
+                    clicked => { root.scroll-request(); }
+                }
+                if root.record-supported: ToolButton {
+                    exporting: root.exporting;
+                    tip: "录音";
+                    commands: "M3 10 V14 M7.5 6 V18 M12 2 V22 M16.5 7 V17 M21 10 V14";
+                    stroke-width: 2px;
+                    clicked => { root.record-request(true); }
+                }
+                if root.record-supported: ToolButton {
+                    exporting: root.exporting;
+                    tip: "录制屏幕";
+                    commands: "M2 5 H16 V19 H2 Z M16 10 L22 6 V18 L16 14 Z";
+                    clicked => { root.record-request(false); }
+                }
+                ToolButton {
+                    exporting: root.exporting;
+                    tip: "识别二维码";
+                    commands: "M3 3 H10 V10 H3 Z M14 3 H21 V10 H14 Z M3 14 H10 V21 H3 Z M5.5 6.5 H7.5 M16.5 6.5 H18.5 M5.5 17.5 H7.5 M13 14 H17 V17 H21 V21 H18 M14 17 V21 H16 M20 13 V15";
+                    clicked => { root.finish(6); }
                 }
             }
 
-            ToolSeparator { }
+            if root.edit-mode: HorizontalLayout {
+                spacing: 4 * Theme.unit;
+                cross-axis-alignment: center;
 
-            ToolButton {
-                exporting: root.exporting;
-                tip: "撤销 (" + root.shortcuts[7] + ")";
-                commands: "M9 5 L3 11 L9 17 M3 11 H14 C21 11 21 21 14 21";
-                enabled: root.can-undo && !root.drawing;
-
-                clicked => {
-                    root.finish-text();
-                    root.undo-edit();
-                    keys.focus();
+                // 标注工具
+                for item in [
+                    { id: 1, tip: "矩形", path: "M4 4 H20 V20 H4 Z" },
+                    { id: 2, tip: "圆形 / 椭圆", path: "M21 12 A9 7 0 1 0 3 12 A9 7 0 1 0 21 12 Z" },
+                    { id: 3, tip: "铅笔", path: "M3 16.5 L16.5 3 L21 7.5 L7.5 21 H3 Z M13 6.5 L17.5 11" },
+                    { id: 4, tip: "箭头", path: "M4 20 L20 4 M9 4 H20 V15" },
+                    { id: 5, tip: "文本", path: "M4 8.5 V5 H20 V8.5 M12 5 V21 M8 21 H16" },
+                    {
+                        id: 6,
+                        tip: "序列号",
+                        path: "M21 12 A9 9 0 1 0 3 12 A9 9 0 1 0 21 12 Z M9 9 L12 7 V17 M9 17 H15"
+                    },
+                    {
+                        id: 7,
+                        tip: "水印",
+                        path: "M12 2 C9 5 4 10 4 15 A8 8 0 0 0 20 15 C20 10 15 5 12 2 Z"
+                    },
+                    {
+                        id: 8,
+                        tip: "马赛克",
+                        path: "M4 2 H9 V9 H2 V4 Q2 2 4 2 Z M15 2 H20 Q22 2 22 4 V9 H15 Z M9 9 H15 V15 H9 Z M2 15 H9 V22 H4 Q2 22 2 20 Z M15 15 H22 V20 Q22 22 20 22 H15 Z"
+                    },
+                    { id: 9, tip: "橡皮擦", path: "M2 15 L15 2 L23 10 L12 21 H8 Z M7 10 L15 18" }
+                ]: ToolButton {
+                    exporting: root.exporting;
+                    icon-filled: item.id == 8;
+                    tip: item.tip;
+                    commands: item.path;
+                    checked: root.active-tool == item.id;
+                    clicked => {
+                        root.select-tool(item.id);
+                    }
                 }
-            }
 
-            ToolSeparator { }
+                ToolSeparator { }
 
-            ToolButton {
-                exporting: root.exporting;
-                tip: "文字识别";
-                commands: "M8 3 H3 V8 M16 3 H21 V8 M3 16 V21 H8 M21 16 V21 H16 M7 17 L12 6 L17 17 M9 13 H15";
-                clicked => { root.finish(5); }
-            }
-            ToolButton {
-                exporting: root.exporting;
-                tip: "长截图";
-                commands: "M7 3 H3 V9 M17 3 H21 V9 M3 15 V21 H7 M21 15 V21 H17 M12 4 V20 M8 8 L12 4 L16 8 M8 16 L12 20 L16 16";
-                clicked => { root.scroll-request(); }
-            }
-            if root.record-supported: ToolButton {
-                exporting: root.exporting;
-                tip: "录音";
-                commands: "M3 10 V14 M7.5 6 V18 M12 2 V22 M16.5 7 V17 M21 10 V14";
-                stroke-width: 2px;
-                clicked => { root.record-request(true); }
-            }
-            if root.record-supported: ToolButton {
-                exporting: root.exporting;
-                tip: "录制屏幕";
-                commands: "M2 5 H16 V19 H2 Z M16 10 L22 6 V18 L16 14 Z";
-                clicked => { root.record-request(false); }
-            }
-            ToolButton {
-                exporting: root.exporting;
-                tip: "识别二维码";
-                commands: "M3 3 H10 V10 H3 Z M14 3 H21 V10 H14 Z M3 14 H10 V21 H3 Z M5.5 6.5 H7.5 M16.5 6.5 H18.5 M5.5 17.5 H7.5 M13 14 H17 V17 H21 V21 H18 M14 17 V21 H16 M20 13 V15";
-                clicked => { root.finish(6); }
+                ToolButton {
+                    exporting: root.exporting;
+                    tip: "撤销 (" + root.shortcuts[7] + ")";
+                    commands: "M9 5 L3 11 L9 17 M3 11 H14 C21 11 21 21 14 21";
+                    enabled: root.can-undo && !root.drawing;
+
+                    clicked => {
+                        root.finish-text();
+                        root.undo-edit();
+                        keys.focus();
+                    }
+                }
             }
 
             ToolSeparator { }
@@ -802,17 +828,17 @@ export component Capture inherits Window {
             }
         }
 
-        // 二级工具栏
+        // 当前标注工具的选项
         ToolBar {
-            horizontal-padding: 10px;
+            horizontal-padding: 10 * Theme.unit;
             visible: toolbar.visible && root.active-tool != 0;
             limit-width: toolbar.limit-width;
             x: max(root.work-left, min(root.right - self.width, root.width - root.work-right - self.width));
-            y: root.bars-y + 46px;
+            y: root.bars-y + root.bar-offset;
 
             // 矩形、椭圆、铅笔、箭头
             if root.active-tool >= 1 && root.active-tool <= 4: HorizontalLayout {
-                spacing: 16px;
+                spacing: 16 * Theme.unit;
                 alignment: start;
                 cross-axis-alignment: center;
 
@@ -849,7 +875,7 @@ export component Capture inherits Window {
             }
 
             if root.active-tool == 5: HorizontalLayout {
-                spacing: 4px;
+                spacing: 4 * Theme.unit;
                 cross-axis-alignment: center;
 
                 ToolButton {
@@ -876,7 +902,7 @@ export component Capture inherits Window {
                 }
 
                 ToolComboBox {
-                    width: 160px;
+                    width: 160 * Theme.unit;
                     bounds: root.menu-bounds;
                     model: root.font-list;
                     current-index <=> root.font-index;
@@ -888,20 +914,20 @@ export component Capture inherits Window {
             }
 
             if root.active-tool == 6: HorizontalLayout {
-                spacing: 10px;
+                spacing: 10 * Theme.unit;
                 cross-axis-alignment: center;
 
-                padding-left: 10px;
+                padding-left: 10 * Theme.unit;
 
                 ToolComboBox {
-                    width: 70px;
+                    width: 70 * Theme.unit;
                     bounds: root.menu-bounds;
                     model: ["1, 2, 3", "A, B, C"];
                     current-index <=> root.serial-format;
                 }
 
                 ToolComboBox {
-                    width: 72px;
+                    width: 72 * Theme.unit;
                     bounds: root.menu-bounds;
                     model: ["实心圆", "空心圆", "纯文字"];
                     current-index <=> root.serial-style;
@@ -909,17 +935,18 @@ export component Capture inherits Window {
             }
 
             if root.active-tool == 7: HorizontalLayout {
-                spacing: 10px;
+                spacing: 10 * Theme.unit;
                 cross-axis-alignment: center;
 
                 LineEdit {
-                    width: 120px;
+                    width: 120 * Theme.unit;
+                    height: 32 * Theme.unit;
                     placeholder-text: "水印内容";
                     text <=> root.watermark-text;
                 }
 
                 ToolComboBox {
-                    width: 64px;
+                    width: 64 * Theme.unit;
                     bounds: root.menu-bounds;
                     model: ["斜上", "斜下", "水平"];
                     current-index <=> root.watermark-position;
@@ -957,11 +984,11 @@ export component Capture inherits Window {
             }
 
             if root.active-tool == 8 || root.active-tool == 9: HorizontalLayout {
-                spacing: 10px;
+                spacing: 10 * Theme.unit;
                 cross-axis-alignment: center;
 
                 ToolComboBox {
-                    width: 78px;
+                    width: 78 * Theme.unit;
                     bounds: root.menu-bounds;
                     model: ["画笔", "矩形"];
                     current-index <=> root.effect-shape;
@@ -976,11 +1003,11 @@ export component Capture inherits Window {
                 }
 
                 if root.active-tool == 8: HorizontalLayout {
-                    spacing: 10px;
+                    spacing: 10 * Theme.unit;
                     cross-axis-alignment: center;
 
                     ToolComboBox {
-                        width: 86px;
+                        width: 86 * Theme.unit;
                         bounds: root.menu-bounds;
                         model: ["马赛克", "模糊"];
                         current-index <=> root.mosaic-mode;
@@ -996,7 +1023,7 @@ export component Capture inherits Window {
             }
 
             if root.active-tool >= 1 && root.active-tool <= 7: ToolSeparator {
-                width: 17px;
+                width: 17 * Theme.unit;
             }
             if root.active-tool >= 1 && root.active-tool <= 7: ColorStrip {
                 value <=> root.pen-color;
@@ -1007,40 +1034,39 @@ export component Capture inherits Window {
         magnifier := Rectangle {
             visible: root.magnifier-active && root.magnifier-image.width > 0;
 
-            width: 151px;
-            height: 213px;
+            width: root.aligned(151 * Theme.unit);
+            height: root.aligned(213 * Theme.unit);
 
             // 优先放在指针右下方，空间不足时沿对应轴翻转。
             pure function place(cursor: length, size: length, limit: length) -> length {
-                let offset = 18px;
+                let offset = root.aligned(18 * Theme.unit);
                 let next = cursor + offset;
                 return max(0px, min(limit - size, next + size <= limit ? next : cursor - offset - size));
             }
-            x: self.place(capture-area.mouse-x, self.width, root.width);
-            y: self.place(capture-area.mouse-y, self.height, root.height);
+            x: self.place(root.aligned(capture-area.mouse-x), self.width, root.width);
+            y: self.place(root.aligned(capture-area.mouse-y), self.height, root.height);
 
             // 独立放大镜区域
             Rectangle {
-                x: 7px;
-                y: 7px;
-                width: 137px;
-                height: 137px;
+                x: root.aligned(7 * Theme.unit);
+                y: self.x;
+                width: self.side * 1phx + 2 * root.stroke;
+                height: self.width;
                 background: #202124;
                 border-color: #888888;
-                border-width: 1px;
+                border-width: root.stroke;
 
                 // 软件渲染器以 1/256 源像素为步长做最近邻采样。
-                property <float> side: round(135px / 1phx);
+                property <float> side: round(135 * Theme.unit / 1phx);
                 property <float> step: max(1, floor(15 * 256 / self.side));
                 property <length> start: ceil(7 * 256 / self.step) * 1phx;
                 property <length> end: ceil(8 * 256 / self.step) * 1phx;
 
                 sample := Image {
-                    x: 1px;
-                    y: 1px;
+                    x: root.stroke;
+                    y: root.stroke;
                     width: parent.side * 1phx;
                     height: self.width;
-                    source: root.magnifier-image;
                     image-fit: fill;
                     image-rendering: pixelated;
                 }
@@ -1051,33 +1077,33 @@ export component Capture inherits Window {
                     y: sample.y + parent.start;
                     width: parent.end - parent.start;
                     height: self.width;
-                    border-width: 1px;
+                    border-width: root.stroke;
                     border-color: root.pixel-color.red * 0.299 + root.pixel-color.green * 0.587 + root.pixel-color.blue * 0.114 > 128 ? black : white;
                 }
             }
 
             // 独立半透明文字区域
             Rectangle {
-                x: 7px;
-                y: 151px;
-                width: 137px;
-                height: 62px;
+                x: 7 * Theme.unit;
+                y: 151 * Theme.unit;
+                width: 137 * Theme.unit;
+                height: 62 * Theme.unit;
                 background: #202124B3;
                 border-radius: 4px;
 
                 // 第一行：颜色方块和颜色值
                 HorizontalLayout {
                     x: 0px;
-                    y: 2px;
+                    y: 2 * Theme.unit;
                     width: parent.width;
-                    height: 18px;
+                    height: 18 * Theme.unit;
                     alignment: center;
                     cross-axis-alignment: center;
-                    spacing: 6px;
+                    spacing: 6 * Theme.unit;
 
                     Rectangle {
-                        width: 12px;
-                        height: 12px;
+                        width: 12 * Theme.unit;
+                        height: 12 * Theme.unit;
                         background: root.pixel-color;
                         border-width: 1px;
                         border-color: #aaaaaa;
@@ -1086,20 +1112,20 @@ export component Capture inherits Window {
                     ToolText {
                         text: root.color-value;
                         color: white;
-                        font-size: 12px;
+                        font-size: 12 * Theme.unit;
                         vertical-alignment: center;
                     }
                 }
 
                 for label[i] in ["切换颜色格式", "复制颜色值"]: Text {
                     x: 0px;
-                    y: 22px + i * 20px;
+                    y: 22 * Theme.unit + i * 20 * Theme.unit;
                     width: parent.width;
-                    height: 18px;
+                    height: 18 * Theme.unit;
                     text: root.shortcuts[9 + i] + "：" + label;
                     overflow: elide;
                     color: white;
-                    font-size: 12px;
+                    font-size: 12 * Theme.unit;
                     horizontal-alignment: center;
                     vertical-alignment: center;
                 }
